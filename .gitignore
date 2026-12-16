@@ -1,0 +1,41 @@
+# Build artifacts
+/target/
+/tools/nvme_bench/target/
+/macos-app/.build/
+/macos-app/Qwen4Studio.app/
+
+# Local model weights, repacked caches & traces
+/models/
+*.gguf
+*.q4exp
+*.q4core
+*.q4pfx
+*.q4pred
+*.q4rag
+*.bench_blob
+*.tsv
+*.log
+
+# Local personal config, plans & AI agent rules/workspace
+/qwen4.json
+AGENTS.md
+CLAUDE.md
+PLAN*.md
+.agents/
+.claude/
+.cursor/
+.gemini/
+
+# Filtered benchmark scratch outputs
+benchmarks/LATEST_BENCHMARK_REPORT_*.md
+benchmarks/latest_metrics_*.json
+benchmarks/.eval_unit_check.py
+
+# OS / Editor / Python temp files
+*.tmp
+*.swp
+*~
+__pycache__/
+.DS_Store
+.vscode/
+.idea/

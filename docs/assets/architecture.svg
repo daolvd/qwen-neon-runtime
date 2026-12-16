@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 540" width="1100" height="540" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#080d18"/>
+      <stop offset="100%" stop-color="#0e1628"/>
+    </linearGradient>
+    <linearGradient id="cRose" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#281625"/>
+      <stop offset="100%" stop-color="#19111d"/>
+    </linearGradient>
+    <linearGradient id="cBlue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#12233d"/>
+      <stop offset="100%" stop-color="#0e182b"/>
+    </linearGradient>
+    <linearGradient id="cAmber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2a1e10"/>
+      <stop offset="100%" stop-color="#1a140f"/>
+    </linearGradient>
+    <linearGradient id="cTeal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0e292d"/>
+      <stop offset="100%" stop-color="#0b1b21"/>
+    </linearGradient>
+    <linearGradient id="cViolet" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#211738"/>
+      <stop offset="100%" stop-color="#151226"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2dd4bf"/>
+    </marker>
+    <marker id="arrViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#a78bfa"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1100" height="540" rx="18" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1098" height="538" rx="17" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="44" fill="#f8fafc" font-size="22" font-weight="700" letter-spacing="-0.3">qwen4-neon — System Architecture</text>
+  <text x="36" y="66" fill="#94a3b8" font-size="13">35B MoE Inference on Apple Silicon · Zero-Swap Streaming within 4–6 GiB RAM</text>
+
+  <!-- Pill -->
+  <rect x="860" y="24" width="204" height="32" rx="16" fill="#0f2528" stroke="#14b8a6" stroke-opacity="0.5"/>
+  <text x="962" y="44" fill="#5eead4" font-size="12" font-weight="600" text-anchor="middle">Pure Rust · Metal GPU · NEON</text>
+
+  <!-- LAYER 1: API & SCHEDULING -->
+  <rect x="36" y="88" width="1028" height="90" rx="14" fill="#0d1526" stroke="#334155" stroke-opacity="0.7"/>
+  <text x="54" y="108" fill="#fb7185" font-size="11" font-weight="700" letter-spacing="1">1. INTERFACE &amp; REQUEST LAYER</text>
+
+  <rect x="54" y="118" width="300" height="48" rx="10" fill="url(#cRose)" stroke="#fb7185" stroke-opacity="0.4"/>
+  <text x="204" y="139" fill="#ffe4e6" font-size="13.5" font-weight="600" text-anchor="middle">Clients &amp; OpenAI API</text>
+  <text x="204" y="156" fill="#cbd5e1" font-size="11.5" text-anchor="middle">CLI · Web UI · Swift App · Tool Calls</text>
+
+  <rect x="398" y="118" width="300" height="48" rx="10" fill="url(#cRose)" stroke="#fb7185" stroke-opacity="0.4"/>
+  <text x="548" y="139" fill="#ffe4e6" font-size="13.5" font-weight="600" text-anchor="middle">Request Scheduler</text>
+  <text x="548" y="156" fill="#cbd5e1" font-size="11.5" text-anchor="middle">Bounded Queue · Prefix Affinity</text>
+
+  <rect x="742" y="118" width="304" height="48" rx="10" fill="url(#cRose)" stroke="#fb7185" stroke-opacity="0.4"/>
+  <text x="894" y="139" fill="#ffe4e6" font-size="13.5" font-weight="600" text-anchor="middle">Prefix State Cache</text>
+  <text x="894" y="156" fill="#cbd5e1" font-size="11.5" text-anchor="middle">Fast Multi-Turn Session Restore</text>
+
+  <line x1="354" y1="142" x2="394" y2="142" stroke="#fb7185" stroke-width="1.8" marker-end="url(#arr)"/>
+  <line x1="698" y1="142" x2="738" y2="142" stroke="#fb7185" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <!-- LAYER 2 LEFT: UNIFIED MEMORY -->
+  <rect x="36" y="202" width="502" height="196" rx="14" fill="#0d1526" stroke="#38bdf8" stroke-opacity="0.4"/>
+  <text x="54" y="224" fill="#38bdf8" font-size="11" font-weight="700" letter-spacing="1">2. UNIFIED MEMORY (4–6 GiB ZERO-COPY)</text>
+
+  <rect x="54" y="238" width="224" height="66" rx="10" fill="url(#cBlue)" stroke="#38bdf8" stroke-opacity="0.4"/>
+  <text x="166" y="264" fill="#e0f2fe" font-size="13.5" font-weight="600" text-anchor="middle">Core Model Weights</text>
+  <text x="166" y="284" fill="#94a3b8" font-size="11.5" text-anchor="middle">Shared Layers &amp; LM Head</text>
+
+  <rect x="296" y="238" width="224" height="66" rx="10" fill="url(#cBlue)" stroke="#38bdf8" stroke-opacity="0.4"/>
+  <text x="408" y="264" fill="#e0f2fe" font-size="13.5" font-weight="600" text-anchor="middle">Hot Expert Cache</text>
+  <text x="408" y="284" fill="#94a3b8" font-size="11.5" text-anchor="middle">Frequently Used Experts</text>
+
+  <rect x="54" y="318" width="224" height="66" rx="10" fill="url(#cBlue)" stroke="#38bdf8" stroke-opacity="0.4"/>
+  <text x="166" y="344" fill="#e0f2fe" font-size="13.5" font-weight="600" text-anchor="middle">Streaming Buffer</text>
+  <text x="166" y="364" fill="#94a3b8" font-size="11.5" text-anchor="middle">Ping-Pong Cold Expert Slots</text>
+
+  <rect x="296" y="318" width="224" height="66" rx="10" fill="url(#cBlue)" stroke="#38bdf8" stroke-opacity="0.4"/>
+  <text x="408" y="344" fill="#e0f2fe" font-size="13.5" font-weight="600" text-anchor="middle">Compressed Context</text>
+  <text x="408" y="364" fill="#94a3b8" font-size="11.5" text-anchor="middle">KV Cache &amp; Recurrent State</text>
+
+  <!-- LAYER 2 RIGHT: METAL GPU COMPUTE -->
+  <rect x="562" y="202" width="502" height="196" rx="14" fill="#0d1526" stroke="#f59e0b" stroke-opacity="0.4"/>
+  <text x="580" y="224" fill="#fbbf24" font-size="11" font-weight="700" letter-spacing="1">3. METAL GPU ENGINE &amp; ACCELERATION</text>
+
+  <rect x="580" y="238" width="466" height="66" rx="10" fill="url(#cAmber)" stroke="#f59e0b" stroke-opacity="0.5"/>
+  <text x="813" y="264" fill="#fef3c7" font-size="14" font-weight="600" text-anchor="middle">Fused Metal Compute Kernels</text>
+  <text x="813" y="284" fill="#cbd5e1" font-size="11.5" text-anchor="middle">Quantized GEMM · Grouped MoE · Flash Attention · Parity Verified</text>
+
+  <rect x="580" y="318" width="224" height="66" rx="10" fill="url(#cAmber)" stroke="#f59e0b" stroke-opacity="0.4"/>
+  <text x="692" y="344" fill="#fef3c7" font-size="13.5" font-weight="600" text-anchor="middle">Speculative Decoding</text>
+  <text x="692" y="364" fill="#cbd5e1" font-size="11.5" text-anchor="middle">Draft &amp; Verify 3–6 Tokens/Pass</text>
+
+  <rect x="822" y="318" width="224" height="66" rx="10" fill="url(#cAmber)" stroke="#f59e0b" stroke-opacity="0.4"/>
+  <text x="934" y="344" fill="#fef3c7" font-size="13.5" font-weight="600" text-anchor="middle">Vision &amp; NeuralRAG</text>
+  <text x="934" y="364" fill="#cbd5e1" font-size="11.5" text-anchor="middle">On-Demand Image &amp; Doc Context</text>
+
+  <!-- LAYER 3 BOTTOM: NVME STREAMING & PREDICTION -->
+  <rect x="36" y="422" width="1028" height="94" rx="14" fill="#0d1526" stroke="#2dd4bf" stroke-opacity="0.4"/>
+  <text x="54" y="442" fill="#2dd4bf" font-size="11" font-weight="700" letter-spacing="1">4. NVME STREAMING &amp; PREDICTION</text>
+
+  <rect x="54" y="452" width="316" height="50" rx="10" fill="url(#cTeal)" stroke="#2dd4bf" stroke-opacity="0.45"/>
+  <text x="212" y="473" fill="#ccfbf1" font-size="13.5" font-weight="600" text-anchor="middle">NVMe Expert Pool</text>
+  <text x="212" y="490" fill="#94a3b8" font-size="11.5" text-anchor="middle">Parallel Direct Reads · Zero OS Swap</text>
+
+  <rect x="392" y="452" width="316" height="50" rx="10" fill="url(#cViolet)" stroke="#a78bfa" stroke-opacity="0.45"/>
+  <text x="550" y="473" fill="#ede9fe" font-size="13.5" font-weight="600" text-anchor="middle">Expert Trajectory Predictor</text>
+  <text x="550" y="490" fill="#94a3b8" font-size="11.5" text-anchor="middle">Predicts Next 5 Layers for Prefetch</text>
+
+  <rect x="730" y="452" width="316" height="50" rx="10" fill="url(#cTeal)" stroke="#2dd4bf" stroke-opacity="0.4"/>
+  <text x="888" y="473" fill="#ccfbf1" font-size="13.5" font-weight="600" text-anchor="middle">Memory Watchdog</text>
+  <text x="888" y="490" fill="#94a3b8" font-size="11.5" text-anchor="middle">Enforces RAM Budget &amp; Idle Release</text>
+
+  <!-- Clean Connectors -->
+  <!-- API -> GPU -->
+  <path d="M 894 166 L 894 198" fill="none" stroke="#64748b" stroke-width="1.8" marker-end="url(#arr)"/>
+  <!-- Memory <-> GPU -->
+  <path d="M 542 300 L 576 300" fill="none" stroke="#38bdf8" stroke-width="2" marker-start="url(#arrCyan)" marker-end="url(#arrCyan)"/>
+  <!-- Predictor -> NVMe -->
+  <path d="M 392 477 L 374 477" fill="none" stroke="#a78bfa" stroke-width="1.8" marker-end="url(#arrViolet)"/>
+  <!-- NVMe -> Streaming Buffer -->
+  <path d="M 332 452 L 332 410 L 166 410 L 166 388" fill="none" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arrTeal)"/>
+  <!-- GPU -> Predictor -->
+  <path d="M 692 384 L 692 410 L 550 410 L 550 448" fill="none" stroke="#a78bfa" stroke-width="1.8" marker-end="url(#arrViolet)"/>
+</svg>

@@ -1,0 +1,4 @@
+{"id": "vi_rust_lru", "domain": "rust_systems_vi", "prompt": "Viết một struct Rust ngắn gọn cài đặt Ring Buffer kích thước cố định N dùng mảng tĩnh `[T; N]` không cấp phát heap và giải thích độ phức tạp bằng tiếng Việt."}
+{"id": "vi_metal_simd", "domain": "gpu_architecture_vi", "prompt": "Giải thích ngắn gọn bằng tiếng Việt cơ chế `simd_sum` trên Apple Metal GPU 32-lane SIMD-group giúp tăng tốc phép nhân ma trận lượng tử hóa Q6_K như thế nào."}
+{"id": "vi_math_coupon", "domain": "math_vi", "prompt": "Tính kỳ vọng số lượng chuyên gia (unique experts) được kích hoạt trong 1 lớp MoE có 256 experts khi 4 token chọn độc lập mỗi token 8 experts, trình bày công thức ngắn gọn bằng tiếng Việt."}
+{"id": "vi_algo_bsearch", "domain": "coding_vi", "prompt": "Viết hàm Python `lower_bound(arr, target)` trả về chỉ số đầu tiên có giá trị >= target kèm 3 dòng assert kiểm tra kết quả."}

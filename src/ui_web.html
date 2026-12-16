@@ -1,0 +1,3297 @@
+<!DOCTYPE html>
+<html lang="vi" data-bs-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>Qwen4 Studio • Metal GPU & OpenAI API</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" crossorigin="anonymous" />
+<link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet" crossorigin="anonymous" />
+<script defer src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" crossorigin="anonymous"></script>
+<style>
+  :root {
+    --nav-h: 56px;
+    --mob-tabs-h: 44px;
+    --q4-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+    --q4-think-bg: rgba(139, 92, 246, 0.08);
+    --q4-think-border: rgba(139, 92, 246, 0.34);
+    --q4-think-accent: #a78bfa;
+    --q4-code-bg: #0b101d;
+    --q4-code-hdr: #141c2f;
+    --q4-code-fg: #e2e8f0;
+  }
+  [data-bs-theme="light"] {
+    --q4-think-bg: rgba(124, 58, 237, 0.06);
+    --q4-think-border: rgba(124, 58, 237, 0.28);
+    --q4-think-accent: #6d28d9;
+    --q4-code-bg: #0f172a;
+    --q4-code-hdr: #1e293b;
+    --q4-code-fg: #f1f5f9;
+  }
+
+  html, body {
+    height: 100%;
+    overflow-x: hidden;
+  }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    display: flex;
+    flex-direction: column;
+    min-height: 100dvh;
+  }
+  .mono { font-family: var(--q4-mono); }
+
+  /* Live status indicator */
+  .live-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--bs-success);
+    box-shadow: 0 0 10px rgba(25, 135, 84, 0.8);
+    flex-shrink: 0;
+    animation: q4pulse 2.2s infinite;
+  }
+  .live-dot.busy { background: var(--bs-warning); box-shadow: 0 0 10px rgba(255, 193, 7, 0.85); }
+  .live-dot.offline { background: var(--bs-danger); box-shadow: 0 0 10px rgba(220, 53, 69, 0.85); animation: none; }
+  @keyframes q4pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.55; transform: scale(0.9); }
+  }
+
+  /* Sticky navbar & responsive view shell */
+  .top-navbar { min-height: var(--nav-h); z-index: 1030; }
+  .mobile-tabbar { z-index: 1025; }
+
+  .view-pane { display: none; flex: 1 1 auto; min-height: 0; }
+  .view-pane.active { display: flex; flex-direction: column; }
+
+  /* Chat 3-column adaptive shell */
+  .studio-shell {
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 0;
+    height: calc(100dvh - var(--nav-h));
+    overflow: hidden;
+  }
+  @media (max-width: 767.98px) {
+    .studio-shell { height: calc(100dvh - var(--nav-h) - var(--mob-tabs-h)); }
+  }
+
+  @media (min-width: 992px) {
+    #controlsOffcanvas.offcanvas-lg {
+      width: 292px !important;
+      flex: 0 0 292px;
+      height: 100%;
+      overflow-y: auto;
+    }
+  }
+  @media (min-width: 1200px) {
+    #telemetryOffcanvas.offcanvas-xl {
+      width: 332px !important;
+      flex: 0 0 332px;
+      height: 100%;
+      overflow-y: auto;
+    }
+  }
+  .offcanvas-body { overflow-y: auto; }
+
+  /* Center chat column */
+  .chat-stage {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    overflow: hidden;
+  }
+  .hud-strip {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .hud-strip::-webkit-scrollbar { display: none; }
+  .hud-chip {
+    white-space: nowrap;
+    font-size: 0.76rem;
+    padding: 0.25rem 0.6rem;
+    border-radius: 999px;
+    border: 1px solid var(--bs-border-color);
+    background: var(--bs-body-bg);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  #chat-feed {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    scroll-behavior: smooth;
+  }
+  .chat-inner {
+    max-width: 920px;
+    margin: 0 auto;
+    width: 100%;
+  }
+
+  /* Message bubbles */
+  .msg-user-bubble {
+    max-width: min(88%, 740px);
+    margin-left: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 260px;
+    overflow-y: auto;
+  }
+  .msg-assistant-card {
+    max-width: 100%;
+    border-radius: 0.85rem;
+  }
+
+  /* Thinking collapsible block */
+  .think-panel {
+    background: var(--q4-think-bg);
+    border: 1px solid var(--q4-think-border);
+    border-left: 3px solid var(--q4-think-accent);
+    border-radius: 0.6rem;
+    padding: 0.5rem 0.75rem;
+    margin-bottom: 0.75rem;
+  }
+  .think-panel summary {
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--q4-think-accent);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .think-panel summary::-webkit-details-marker { display: none; }
+  .think-dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--q4-think-accent);
+    display: inline-block;
+    margin-right: 0.4rem;
+  }
+  .think-panel.thinking .think-dot {
+    animation: q4pulse 1s infinite;
+    box-shadow: 0 0 8px var(--q4-think-accent);
+  }
+  .think-body {
+    margin-top: 0.5rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid var(--q4-think-border);
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 0.8rem;
+    line-height: 1.55;
+    max-height: 260px;
+    overflow-y: auto;
+    opacity: 0.92;
+  }
+
+  /* Markdown rendering */
+  .md-body {
+    font-size: 0.94rem;
+    line-height: 1.64;
+    word-break: break-word;
+  }
+  .md-body.raw-mode {
+    white-space: pre-wrap;
+    font-family: var(--q4-mono);
+    font-size: 0.82rem;
+  }
+  .md-body p { margin-bottom: 0.65rem; }
+  .md-body p:last-child { margin-bottom: 0; }
+  .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+    font-weight: 700;
+    margin: 0.95rem 0 0.45rem;
+    line-height: 1.3;
+  }
+  .md-body h1 { font-size: 1.25rem; }
+  .md-body h2 { font-size: 1.1rem; }
+  .md-body h3 { font-size: 1rem; }
+  .md-body h4 { font-size: 0.94rem; }
+  .md-body ul, .md-body ol { padding-left: 1.35rem; margin-bottom: 0.65rem; }
+  .md-body li { margin-bottom: 0.2rem; }
+  .md-body blockquote {
+    border-left: 3px solid var(--bs-info);
+    padding: 0.35rem 0.75rem;
+    margin: 0.6rem 0;
+    background: rgba(var(--bs-info-rgb), 0.08);
+    border-radius: 0 0.4rem 0.4rem 0;
+  }
+  .md-body code.inline-code {
+    font-family: var(--q4-mono);
+    font-size: 0.84em;
+    padding: 0.12em 0.38em;
+    border-radius: 0.3rem;
+    background: rgba(var(--bs-primary-rgb), 0.14);
+    color: var(--bs-info-text-emphasis);
+  }
+  .code-wrap {
+    margin: 0.65rem 0;
+    border-radius: 0.6rem;
+    overflow: hidden;
+    border: 1px solid var(--bs-border-color);
+    background: var(--q4-code-bg);
+  }
+  .code-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.32rem 0.7rem;
+    background: var(--q4-code-hdr);
+    color: #94a3b8;
+    font-size: 0.74rem;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  }
+  .code-wrap pre {
+    margin: 0;
+    padding: 0.75rem 0.9rem;
+    overflow-x: auto;
+    font-family: var(--q4-mono);
+    font-size: 0.82rem;
+    line-height: 1.5;
+    color: var(--q4-code-fg);
+  }
+
+  /* Composer dropzone */
+  .composer-dock {
+    padding-bottom: max(0.65rem, env(safe-area-inset-bottom));
+    transition: box-shadow 0.15s ease, border-color 0.15s ease;
+  }
+  .composer-dock.drag-over {
+    outline: 2px dashed var(--bs-primary);
+    outline-offset: -4px;
+    background: rgba(var(--bs-primary-rgb), 0.08) !important;
+  }
+  .img-chip {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.2rem 0.45rem 0.2rem 0.25rem;
+    border-radius: 0.5rem;
+    border: 1px solid var(--bs-border-color);
+    background: var(--bs-body-bg);
+    max-width: 210px;
+  }
+  .img-chip img {
+    width: 38px;
+    height: 38px;
+    object-fit: cover;
+    border-radius: 0.35rem;
+    flex-shrink: 0;
+  }
+  .user-img-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-bottom: 0.4rem;
+  }
+  .user-img-grid img {
+    max-width: 180px;
+    max-height: 140px;
+    object-fit: cover;
+    border-radius: 0.5rem;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+  }
+  .vision-panel {
+    background: rgba(13, 202, 240, 0.07);
+    border: 1px solid rgba(13, 202, 240, 0.3);
+    border-left: 3px solid var(--bs-info);
+    border-radius: 0.55rem;
+    padding: 0.4rem 0.7rem;
+    margin-bottom: 0.65rem;
+  }
+  .vision-panel summary {
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+    font-size: 0.76rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem;
+  }
+  .vision-panel summary::-webkit-details-marker { display: none; }
+  .vision-ocr-pre {
+    margin: 0.45rem 0 0;
+    padding-top: 0.45rem;
+    border-top: 1px solid rgba(13, 202, 240, 0.22);
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 0.75rem;
+    line-height: 1.45;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  #prompt-input {
+    resize: none;
+    max-height: 180px;
+    min-height: 44px;
+    line-height: 1.45;
+  }
+
+  /* Charts */
+  canvas.q4-chart {
+    width: 100%;
+    height: 155px;
+    display: block;
+    border-radius: 0.5rem;
+    background: rgba(15, 23, 42, 0.25);
+    border: 1px solid var(--bs-border-color);
+  }
+  canvas.q4-spark {
+    width: 100%;
+    height: 74px;
+    display: block;
+    border-radius: 0.45rem;
+    background: rgba(15, 23, 42, 0.22);
+    border: 1px solid var(--bs-border-color);
+  }
+
+  /* Starter cards hover */
+  .starter-card {
+    cursor: pointer;
+    transition: transform 0.14s ease, border-color 0.14s ease;
+  }
+  .starter-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--bs-primary) !important;
+  }
+
+  /* Scrollbar polish */
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.35); border-radius: 999px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.55); }
+</style>
+</head>
+<body>
+
+<!-- Top Responsive Navbar -->
+<nav class="navbar navbar-expand top-navbar sticky-top border-bottom bg-body-tertiary px-2 px-md-3 py-1">
+  <div class="container-fluid px-0 gap-2 flex-nowrap">
+    <div class="d-flex align-items-center gap-2 min-w-0">
+      <button class="btn btn-outline-secondary btn-sm d-lg-none" type="button"
+              data-bs-toggle="offcanvas" data-bs-target="#controlsOffcanvas"
+              aria-controls="controlsOffcanvas" title="Controls">
+        <i class="bi bi-sliders2"></i>
+      </button>
+      <div class="live-dot" id="live-dot"></div>
+      <div class="text-truncate">
+        <div class="fw-bold lh-1" style="font-size:0.95rem">Qwen4 Studio</div>
+        <div class="text-body-secondary text-truncate d-none d-sm-block" id="gpu-sub" style="font-size:0.71rem">
+          Apple Silicon Metal 3.1 • OpenAI API Ready
+        </div>
+      </div>
+    </div>
+
+    <!-- Desktop View Tabs -->
+    <ul class="nav nav-pills nav-sm d-none d-md-flex gap-1 mx-auto flex-nowrap" id="desktop-nav-tabs">
+      <li class="nav-item">
+        <button class="nav-link active py-1 px-3 small" data-view="chat" onclick="switchView('chat')">
+          <i class="bi bi-chat-dots me-1"></i><span data-i18n="tab_chat">Chat</span>
+        </button>
+      </li>
+      <li class="nav-item">
+        <button class="nav-link py-1 px-3 small" data-view="telemetry" onclick="switchView('telemetry')">
+          <i class="bi bi-speedometer2 me-1"></i><span data-i18n="tab_telemetry">Telemetry</span>
+        </button>
+      </li>
+      <li class="nav-item">
+        <button class="nav-link py-1 px-3 small" data-view="niah" onclick="switchView('niah')">
+          <i class="bi bi-layers me-1"></i><span data-i18n="tab_niah">128K Lab</span>
+        </button>
+      </li>
+      <li class="nav-item">
+        <button class="nav-link py-1 px-3 small" data-view="openai" onclick="switchView('openai')">
+          <i class="bi bi-braces-asterisk me-1"></i><span>OpenAI API</span>
+        </button>
+      </li>
+    </ul>
+
+    <!-- Right Utilities -->
+    <div class="d-flex align-items-center gap-1 gap-md-2 flex-shrink-0">
+      <div class="d-none d-xxl-flex align-items-center gap-2 border rounded-pill px-3 py-1 bg-body mono" style="font-size:0.75rem">
+        <span>Phys <b class="text-info" id="hdr-phys">--</b></span>
+        <span class="text-body-tertiary">|</span>
+        <span>Metal <b class="text-primary" id="hdr-metal">--</b></span>
+        <span class="text-body-tertiary">|</span>
+        <span>Budget <b class="text-warning" id="hdr-budget">--</b></span>
+        <span class="text-body-tertiary">|</span>
+        <span>Swap <b id="hdr-swap">--</b></span>
+      </div>
+      <button class="btn btn-outline-secondary btn-sm mono" id="btn-lang" onclick="toggleLang()" title="Tiếng Việt / English">VI</button>
+      <button class="btn btn-outline-secondary btn-sm" id="btn-theme" onclick="toggleTheme()" title="Dark / Light">
+        <i class="bi bi-moon-stars" id="icon-theme"></i>
+      </button>
+      <button class="btn btn-outline-info btn-sm d-xl-none" type="button"
+              data-bs-toggle="offcanvas" data-bs-target="#telemetryOffcanvas"
+              aria-controls="telemetryOffcanvas" title="Live Telemetry">
+        <i class="bi bi-activity"></i>
+      </button>
+    </div>
+  </div>
+</nav>
+
+<!-- Mobile Bottom/Secondary Tab Strip (< md) -->
+<div class="mobile-tabbar d-md-none border-bottom bg-body-tertiary px-2 py-1">
+  <div class="nav nav-pills nav-fill gap-1" id="mobile-nav-tabs">
+    <button class="nav-link active py-1 px-1 small" data-view="chat" onclick="switchView('chat')">
+      <i class="bi bi-chat-dots"></i> <span data-i18n="tab_chat">Chat</span>
+    </button>
+    <button class="nav-link py-1 px-1 small" data-view="telemetry" onclick="switchView('telemetry')">
+      <i class="bi bi-speedometer2"></i> <span data-i18n="tab_telemetry_short">Stats</span>
+    </button>
+    <button class="nav-link py-1 px-1 small" data-view="niah" onclick="switchView('niah')">
+      <i class="bi bi-layers"></i> <span>128K</span>
+    </button>
+    <button class="nav-link py-1 px-1 small" data-view="openai" onclick="switchView('openai')">
+      <i class="bi bi-braces-asterisk"></i> <span>API</span>
+    </button>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- VIEW 1: RESPONSIVE CHAT STUDIO (Bootstrap Offcanvas-LG + Offcanvas-XL) -->
+<!-- ====================================================================== -->
+<main class="view-pane active" id="view-chat">
+  <div class="studio-shell">
+
+    <!-- Left Sidebar / Offcanvas Drawer: Controls & Presets -->
+    <aside class="offcanvas-lg offcanvas-start border-end bg-body-tertiary" tabindex="-1" id="controlsOffcanvas" aria-labelledby="controlsOffcanvasLabel">
+      <div class="offcanvas-header border-bottom py-2">
+        <h6 class="offcanvas-title fw-semibold" id="controlsOffcanvasLabel">
+          <i class="bi bi-sliders2 me-1 text-primary"></i><span data-i18n="controls_title">Cấu hình Inference</span>
+        </h6>
+        <button type="button" class="btn-close" data-bs-dismiss="offcanvas" data-bs-target="#controlsOffcanvas"></button>
+      </div>
+      <div class="offcanvas-body d-flex flex-column gap-3 p-3">
+
+        <!-- OpenAI Endpoint Quick Badge -->
+        <div class="card border-info-subtle bg-body">
+          <div class="card-body p-2">
+            <div class="d-flex justify-content-between align-items-center mb-1">
+              <span class="badge text-bg-info"><i class="bi bi-plug-fill me-1"></i>OpenAI API</span>
+              <button class="btn btn-link btn-sm p-0 text-decoration-none small" onclick="switchView('openai'); closeMobileDrawers();" data-i18n="open_docs">Chi tiết →</button>
+            </div>
+            <div class="input-group input-group-sm">
+              <input type="text" class="form-control mono" id="side-openai-url" readonly value="http://127.0.0.1:7860/v1" style="font-size:0.72rem" />
+              <button class="btn btn-outline-secondary" onclick="copyText(document.getElementById('side-openai-url').value)" title="Copy Base URL">
+                <i class="bi bi-clipboard"></i>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Inference Options -->
+        <div class="d-flex flex-column gap-2">
+          <div class="text-uppercase text-body-secondary fw-semibold" style="font-size:0.7rem;letter-spacing:0.06em" data-i18n="sec_params">Tham số Model</div>
+
+          <div>
+            <label class="form-label small mb-1 d-flex justify-content-between" for="opt-reasoning">
+              <span><i class="bi bi-cpu me-1 text-info"></i><span data-i18n="lbl_reasoning">Reasoning / Thinking</span></span>
+            </label>
+            <select class="form-select form-select-sm" id="opt-reasoning" onchange="syncReasoningUI(this.value)">
+              <option value="low" selected>Low (Suy luận nhanh — Mặc định)</option>
+              <option value="high">High (Suy luận sâu — Toán/Code)</option>
+              <option value="off">Off (Trả lời thẳng — Không &lt;think&gt;)</option>
+            </select>
+          </div>
+
+          <div>
+            <label class="form-label small mb-1" for="opt-prefill-mode">
+              <i class="bi bi-lightning-charge me-1 text-warning"></i><span data-i18n="lbl_prefill_mode">Chế độ Prefill</span>
+            </label>
+            <select class="form-select form-select-sm" id="opt-prefill-mode" onchange="syncPrefillUI(this.value)">
+              <option value="normal" selected>Exact (Top-8 · ε=0 · Coding)</option>
+              <option value="turbo">Adaptive (Cum-MoE · ε=0.001)</option>
+              <option value="ultra">Ultra-Turbo (Sparse · ε=0.01)</option>
+            </select>
+          </div>
+
+          <div>
+            <label class="form-label small mb-1 d-flex justify-content-between" for="opt-vision-mode">
+              <span><i class="bi bi-eye me-1 text-info"></i><span data-i18n="lbl_vision_mode">Chế độ Vision / Ảnh</span></span>
+              <span class="badge text-bg-secondary mono" id="vision-mmproj-badge" style="font-size:0.64rem">ANE+ViT</span>
+            </label>
+            <select class="form-select form-select-sm" id="opt-vision-mode" onchange="syncVisionModeUI(this.value)">
+              <option value="hybrid" selected>Hybrid (ANE OCR ∥ ViT 512px)</option>
+              <option value="ocr">OCR (macOS ANE · 0B VRAM)</option>
+              <option value="vit">ViT (Layer-Stream 1024px)</option>
+            </select>
+          </div>
+
+          <div class="row g-2">
+            <div class="col-6">
+              <label class="form-label small mb-1" for="opt-topk">Verify Top-K</label>
+              <select class="form-select form-select-sm" id="opt-topk" onchange="updateHudMode()">
+                <option value="auto" selected>Auto 8→6</option>
+                <option value="3">Top-3</option>
+                <option value="4">Top-4</option>
+                <option value="6">Top-6</option>
+                <option value="8">Top-8</option>
+              </select>
+            </div>
+            <div class="col-6">
+              <label class="form-label small mb-1" for="opt-max-tok">Max Tokens</label>
+              <input type="number" class="form-control form-control-sm mono" id="opt-max-tok" value="1024" min="16" max="131072" step="64" disabled />
+            </div>
+          </div>
+
+          <div class="row g-2">
+            <div class="col-6">
+              <label class="form-label small mb-1" for="opt-temp">Temperature</label>
+              <input type="number" class="form-control form-control-sm mono" id="opt-temp" value="0.00" min="0.00" max="1.50" step="0.10" />
+            </div>
+            <div class="col-6">
+              <label class="form-label small mb-1" for="opt-rep">Rep Penalty</label>
+              <input type="number" class="form-control form-control-sm mono" id="opt-rep" value="1.08" min="1.00" max="1.50" step="0.02" />
+            </div>
+          </div>
+
+          <div class="card bg-body border p-2 d-flex flex-column gap-2 mt-1">
+            <div class="form-check form-switch mb-0 small">
+              <input class="form-check-input" type="checkbox" role="switch" id="opt-full-tok" checked onchange="toggleFullTok()" />
+              <label class="form-check-label" for="opt-full-tok" data-i18n="lbl_full_eos">Full đến EOS (≤128K)</label>
+            </div>
+            <div class="form-check form-switch mb-0 small">
+              <input class="form-check-input" type="checkbox" role="switch" id="opt-spec" checked />
+              <label class="form-check-label" for="opt-spec">8-Node MTP / DFlash2 Tree</label>
+            </div>
+            <div class="form-check form-switch mb-0 small">
+              <input class="form-check-input" type="checkbox" role="switch" id="opt-keep-ctx" checked />
+              <label class="form-check-label" for="opt-keep-ctx" data-i18n="lbl_keep_ctx">Giữ Context đa lượt</label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Presets -->
+        <div class="d-flex flex-column gap-1">
+          <div class="text-uppercase text-body-secondary fw-semibold mb-1" style="font-size:0.7rem;letter-spacing:0.06em" data-i18n="sec_presets">Câu hỏi mẫu nhanh</div>
+          <button class="btn btn-outline-secondary btn-sm text-start text-truncate" onclick="applyPreset(0); closeMobileDrawers();">
+            <i class="bi bi-lightbulb me-1 text-warning"></i>Đố Logic 3 Hộp (Thinking)
+          </button>
+          <button class="btn btn-outline-secondary btn-sm text-start text-truncate" onclick="applyPreset(1); closeMobileDrawers();">
+            <i class="bi bi-code-slash me-1 text-info"></i>Rust generic binary_search
+          </button>
+          <button class="btn btn-outline-secondary btn-sm text-start text-truncate" onclick="applyPreset(2); closeMobileDrawers();">
+            <i class="bi bi-git me-1 text-success"></i>Merge 2 Sorted Slices (Rust)
+          </button>
+          <button class="btn btn-outline-secondary btn-sm text-start text-truncate" onclick="applyPreset(3); closeMobileDrawers();">
+            <i class="bi bi-calculator me-1 text-primary"></i>Toán tổ hợp 4 chữ số
+          </button>
+          <button class="btn btn-outline-secondary btn-sm text-start text-truncate" onclick="applyPreset(4); closeMobileDrawers();">
+            <i class="bi bi-memory me-1 text-danger"></i>Unified Memory & Metal 3.1
+          </button>
+        </div>
+
+        <!-- Reset Button -->
+        <div class="mt-auto pt-2 border-top d-grid gap-2">
+          <button class="btn btn-outline-danger btn-sm" id="btn-reset" onclick="resetContext(true); closeMobileDrawers();">
+            <i class="bi bi-trash3 me-1"></i><span data-i18n="btn_new_chat">Cuộc trò chuyện mới (Xoá KV)</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center Fluid Chat Column -->
+    <section class="chat-stage">
+      <!-- Live HUD Strip (horizontal scroll on mobile, zero wrapping!) -->
+      <div class="hud-strip d-flex flex-nowrap align-items-center gap-2 px-3 py-2 border-bottom bg-body-tertiary overflow-x-auto">
+        <span class="badge text-bg-secondary mono" id="status-tag">SẴN SÀNG</span>
+        <span class="hud-chip mono"><i class="bi bi-lightning-fill text-info"></i>Decode <b class="text-info" id="hud-decode">0.0 tok/s</b></span>
+        <span class="hud-chip mono"><i class="bi bi-clock-history text-success"></i>Prefill <b class="text-success" id="hud-prefill">--</b></span>
+        <span class="hud-chip mono"><i class="bi bi-memory text-primary"></i>RAM <b id="hud-ram">-- GiB</b></span>
+        <span class="hud-chip mono"><i class="bi bi-layers text-warning"></i>Ctx <b id="hud-ctx">0 / 128K</b></span>
+        <span class="hud-chip mono d-none d-sm-inline-flex"><i class="bi bi-cpu text-info"></i><b id="hud-mode">Auto 8→6 · LOW · EXACT</b></span>
+        <span class="hud-chip mono d-none" id="hud-queue-chip"><i class="bi bi-collection text-warning"></i>Queue <b id="hud-queue">0</b></span>
+      </div>
+
+      <!-- Live Prefill Progress Banner -->
+      <div class="border-bottom bg-body-tertiary px-3 py-2 d-none" id="pf-bar-box">
+        <div class="chat-inner">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1 small mono">
+            <span class="fw-semibold text-info" id="pf-bar-lbl">Prefill: 0 / 0 tok (0.0%)</span>
+            <span class="text-body-secondary" id="pf-bar-eta">0.0s</span>
+          </div>
+          <div class="progress mb-2" style="height:8px">
+            <div class="progress-bar progress-bar-striped progress-bar-animated bg-info" id="pf-fill" style="width:0%"></div>
+          </div>
+          <div class="d-flex flex-wrap gap-3 text-body-secondary mono" style="font-size:0.74rem">
+            <span>Hot KV: <b class="text-body" id="pf-hot-cap">--</b></span>
+            <span>Cold RAM: <b class="text-warning" id="pf-evicted">0.0 MiB</b></span>
+            <span>Swap-In: <b class="text-info" id="pf-swapin">0 pg</b></span>
+            <span>LSE Skips: <b class="text-success" id="pf-lse">0%</b></span>
+            <span>SSD Write: <b class="text-success" id="pf-ssd-io">0.0 MiB (0B SSD)</b></span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Scrollable Conversation Feed -->
+      <div id="chat-feed" class="p-3">
+        <div class="chat-inner d-flex flex-column gap-3" id="chat-messages">
+          <!-- Welcome Hero (hidden once first message arrives) -->
+          <div id="chat-empty-state" class="py-3 py-md-4">
+            <div class="text-center mb-4">
+              <span class="badge rounded-pill text-bg-primary-subtle border border-primary-subtle text-primary-emphasis mb-2 px-3 py-2 mono">
+                <i class="bi bi-gpu-card me-1"></i>Qwen4-35B-A3B (+20.5B PLE) • Metal 3.1 GPU
+              </span>
+              <h2 class="h4 fw-bold mb-1" data-i18n="welcome_title">Trò chuyện &amp; Đo hiệu năng LLM thời gian thực</h2>
+              <p class="text-body-secondary small mb-0" data-i18n="welcome_sub">
+                Hỗ trợ Thinking (&lt;think&gt;), Context 128K (Cold-Tier RAM 0B SSD Write), kéo-thả file tài liệu và OpenAI API chuẩn (/v1).
+              </p>
+            </div>
+            <div class="row row-cols-1 row-cols-sm-2 g-2 g-md-3">
+              <div class="col">
+                <div class="card h-100 starter-card" onclick="runPresetNow(0)">
+                  <div class="card-body p-3">
+                    <div class="fw-semibold small mb-1"><i class="bi bi-lightbulb text-warning me-1"></i>Đố Logic 3 Hộp (Thinking)</div>
+                    <div class="text-body-secondary" style="font-size:0.78rem">Kiểm tra khả năng suy luận từng bước &lt;think&gt; và tốc độ MTP Tree.</div>
+                  </div>
+                </div>
+              </div>
+              <div class="col">
+                <div class="card h-100 starter-card" onclick="runPresetNow(1)">
+                  <div class="card-body p-3">
+                    <div class="fw-semibold small mb-1"><i class="bi bi-code-slash text-info me-1"></i>Rust Generic Binary Search</div>
+                    <div class="text-body-secondary" style="font-size:0.78rem">Viết hàm Rust + 2 unit test + bảng độ phức tạp bằng tiếng Việt.</div>
+                  </div>
+                </div>
+              </div>
+              <div class="col">
+                <div class="card h-100 starter-card" onclick="switchView('niah')">
+                  <div class="card-body p-3">
+                    <div class="fw-semibold small mb-1"><i class="bi bi-layers text-success me-1"></i>Test Context 128K (NIAH Lab)</div>
+                    <div class="text-body-secondary" style="font-size:0.78rem">Chôn mật mã trong 4K–128K token và kiểm tra độ chính xác Cold-Tier KV.</div>
+                  </div>
+                </div>
+              </div>
+              <div class="col">
+                <div class="card h-100 starter-card" onclick="switchView('openai')">
+                  <div class="card-body p-3">
+                    <div class="fw-semibold small mb-1"><i class="bi bi-braces-asterisk text-primary me-1"></i>Kết nối OpenAI API (/v1)</div>
+                    <div class="text-body-secondary" style="font-size:0.78rem">Dùng ngay với Python SDK, cURL, Open WebUI, Cline, Cursor tại /v1.</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Sticky Responsive Composer Dock -->
+      <div class="composer-dock border-top bg-body-tertiary px-2 px-md-3 pt-2" id="composer-dock">
+        <div class="chat-inner">
+          <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+            <div class="d-flex align-items-center gap-1 flex-wrap">
+              <div class="btn-group btn-group-sm" role="group" aria-label="Reasoning">
+                <button type="button" class="btn btn-outline-primary active" id="q-r-low" onclick="syncReasoningUI('low')">Low</button>
+                <button type="button" class="btn btn-outline-primary" id="q-r-high" onclick="syncReasoningUI('high')">High</button>
+                <button type="button" class="btn btn-outline-secondary" id="q-r-off" onclick="syncReasoningUI('off')">Off</button>
+              </div>
+              <select class="form-select form-select-sm w-auto d-none d-sm-inline-block" id="q-prefill" onchange="syncPrefillUI(this.value)" style="font-size:0.76rem">
+                <option value="normal" selected>Exact Prefill</option>
+                <option value="turbo">Adaptive Prefill</option>
+                <option value="ultra">Ultra-Turbo</option>
+              </select>
+              <select class="form-select form-select-sm w-auto" id="q-vision-mode" onchange="syncVisionModeUI(this.value)" style="font-size:0.76rem" title="Vision Mode (Hybrid / OCR / ViT)">
+                <option value="hybrid" selected>Vision: Hybrid</option>
+                <option value="ocr">Vision: OCR (ANE)</option>
+                <option value="vit">Vision: ViT</option>
+              </select>
+              <button type="button" class="btn btn-outline-info btn-sm" onclick="document.getElementById('image-upload').click()" title="Attach image(s) or paste Cmd+V (PNG/JPG/WebP/HEIC)">
+                <i class="bi bi-image"></i><span class="d-none d-md-inline ms-1" data-i18n="btn_image">Ảnh</span>
+              </button>
+              <input type="file" id="image-upload" accept="image/*" multiple class="d-none" onchange="loadImageFiles(event)" />
+              <button type="button" class="btn btn-outline-secondary btn-sm" onclick="document.getElementById('file-upload').click()" title="Attach file (≤128K tokens)">
+                <i class="bi bi-paperclip"></i><span class="d-none d-md-inline ms-1" data-i18n="btn_attach">Nạp file</span>
+              </button>
+              <input type="file" id="file-upload" accept=".txt,.md,.rs,.py,.js,.ts,.tsx,.json,.log,.csv,.c,.cpp,.h,.m,.swift,.html,.css,.toml,.yaml,.yml" class="d-none" onchange="loadPromptFile(event)" />
+            </div>
+            <div class="d-flex align-items-center gap-2">
+              <span class="text-body-secondary d-none d-md-inline" style="font-size:0.74rem" id="composer-hint">Enter gửi • Shift+Enter xuống dòng • Cmd+V dán ảnh</span>
+              <button type="button" class="btn btn-outline-secondary btn-sm" onclick="resetContext(true)" title="New Chat / Clear KV">
+                <i class="bi bi-plus-lg"></i><span class="d-none d-sm-inline ms-1" data-i18n="btn_clear_short">Mới</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="pending-images-bar" class="d-none d-flex flex-wrap align-items-center gap-2 mb-2"></div>
+
+          <div class="d-flex align-items-end gap-2">
+            <textarea class="form-control" id="prompt-input" rows="2" placeholder="Hỏi Qwen4-35B-A3B... (kéo-thả/dán ảnh Cmd+V hoặc file .txt/.rs/.md vào đây)"></textarea>
+            <button class="btn btn-primary px-3 py-2 flex-shrink-0" id="btn-run" onclick="runQuery()">
+              <i class="bi bi-send-fill"></i><span class="d-none d-sm-inline ms-1" data-i18n="btn_send">Gửi</span>
+            </button>
+            <button class="btn btn-danger px-3 py-2 flex-shrink-0 d-none" id="btn-stop" onclick="stopQuery()">
+              <i class="bi bi-stop-fill"></i><span class="d-none d-sm-inline ms-1" data-i18n="btn_stop">Dừng</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Live Telemetry Inspector (Docked >= xl, Offcanvas < xl) -->
+    <aside class="offcanvas-xl offcanvas-end border-start bg-body-tertiary" tabindex="-1" id="telemetryOffcanvas" aria-labelledby="telemetryOffcanvasLabel">
+      <div class="offcanvas-header border-bottom py-2">
+        <h6 class="offcanvas-title fw-semibold" id="telemetryOffcanvasLabel">
+          <i class="bi bi-activity me-1 text-info"></i><span data-i18n="inspector_title">Telemetry Thời Gian Thực</span>
+        </h6>
+        <button type="button" class="btn-close" data-bs-dismiss="offcanvas" data-bs-target="#telemetryOffcanvas"></button>
+      </div>
+      <div class="offcanvas-body d-flex flex-column gap-3 p-3">
+
+        <!-- Decode & Sparkline -->
+        <div class="card shadow-sm">
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center mb-1">
+              <span class="text-uppercase text-body-secondary fw-semibold" style="font-size:0.7rem" data-i18n="card_decode">Tốc độ Decode</span>
+              <span class="badge text-bg-info mono" id="ins-drafter">BLK.40 MTP</span>
+            </div>
+            <div class="fs-3 fw-bold text-info mono lh-1 mb-2"><span id="ins-tps">0.00</span> <span class="fs-6 fw-normal text-body-secondary">tok/s</span></div>
+            <canvas id="canvas-spark-tps" class="q4-spark mb-2"></canvas>
+            <div class="d-flex justify-content-between small mono text-body-secondary">
+              <span>Warm: <b class="text-success" id="ins-warm">0.0</b></span>
+              <span>Peak: <b class="text-body" id="ins-peak">0.0</b></span>
+              <span id="ins-tpot">0.0 ms/t</span>
+            </div>
+            <div class="d-flex justify-content-between small mono text-body-secondary mt-1 pt-1 border-top">
+              <span>Prefill:</span>
+              <b class="text-info" id="ins-prefill">--</b>
+            </div>
+          </div>
+        </div>
+
+        <!-- Unified Memory (Mach VM) -->
+        <div class="card shadow-sm">
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center mb-1">
+              <span class="text-uppercase text-body-secondary fw-semibold" style="font-size:0.7rem">Unified Memory (Mach VM)</span>
+              <span class="badge text-bg-warning-subtle border border-warning-subtle text-warning-emphasis mono" id="ins-budget-badge">-- GiB</span>
+            </div>
+            <div class="d-flex align-items-baseline justify-content-between mb-1 mono">
+              <span class="fs-4 fw-bold text-primary" id="ins-phys">-- GiB</span>
+              <span class="small text-body-secondary">Δ <b id="ins-delta">0.0 MiB</b></span>
+            </div>
+            <div class="progress mb-2" style="height:6px">
+              <div class="progress-bar bg-primary" id="ins-ram-bar" style="width:0%"></div>
+            </div>
+            <div class="small mono text-body-secondary d-flex flex-column gap-1">
+              <div class="d-flex justify-content-between"><span>Metal Wired:</span><b class="text-body" id="ins-metal">-- GiB</b></div>
+              <div class="d-flex justify-content-between"><span>RSS / Peak:</span><b class="text-body" id="ins-rss-peak">-- / --</b></div>
+              <div class="d-flex justify-content-between"><span>Host Free:</span><b class="text-body" id="ins-avail">-- / --</b></div>
+              <div class="d-flex justify-content-between"><span>macOS Swap:</span><b id="ins-swap">-- GiB</b></div>
+              <div class="d-flex justify-content-between"><span>Swap Watchdog:</span><b class="text-success" id="ins-swap-wd">NORMAL</b></div>
+              <div class="text-truncate pt-1 border-top" style="font-size:0.72rem" id="ins-arena-split">Core -- · Exp -- · Ctx --</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2-Class Slab & KV Tier -->
+        <div class="card shadow-sm">
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+              <span class="text-uppercase text-body-secondary fw-semibold" style="font-size:0.7rem">Slab Cache &amp; 128K KV</span>
+              <span class="badge text-bg-success mono" id="ins-hit">0.0%</span>
+            </div>
+            <div class="small mono text-body-secondary d-flex flex-column gap-1">
+              <div class="d-flex justify-content-between"><span>GDSF Slots:</span><b class="text-body" id="ins-gdsf">0 / --</b></div>
+              <div class="d-flex justify-content-between"><span>Avg tok/pass:</span><b class="text-info" id="ins-tok-pass">0.00 (0%)</b></div>
+              <div class="d-flex justify-content-between"><span>NVMe Read:</span><b class="text-body" id="ins-nvme">0.0 MiB/tok</b></div>
+              <div class="d-flex justify-content-between"><span>Hot KV Cap:</span><b class="text-body" id="ins-kv-cap">-- tok</b></div>
+              <div class="d-flex justify-content-between"><span>Cold Tier:</span><b class="text-success" id="ins-kv-backend">RAM 0B SSD</b></div>
+              <div class="d-flex justify-content-between"><span>Prefix Cache:</span><b class="text-info" id="ins-pfx-cache">0/4 · 0 hit</b></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mini X-Ray Latency -->
+        <div class="card shadow-sm">
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+              <span class="text-uppercase text-body-secondary fw-semibold" style="font-size:0.7rem">X-Ray ms/pass</span>
+              <span class="small mono text-body-secondary" id="ins-xray-tot">0.00 ms</span>
+            </div>
+            <div class="progress-stacked mb-2" style="height:10px">
+              <div class="progress" id="ix-trunk" style="width:70%"><div class="progress-bar bg-info"></div></div>
+              <div class="progress" id="ix-mtp" style="width:14%"><div class="progress-bar bg-primary"></div></div>
+              <div class="progress" id="ix-nvme" style="width:7%"><div class="progress-bar bg-danger"></div></div>
+              <div class="progress" id="ix-ple" style="width:5%"><div class="progress-bar bg-warning"></div></div>
+              <div class="progress" id="ix-lm" style="width:3%"><div class="progress-bar bg-success"></div></div>
+              <div class="progress" id="ix-cm" style="width:1%"><div class="progress-bar bg-secondary"></div></div>
+            </div>
+            <div class="d-flex flex-wrap gap-2 mono text-body-secondary" style="font-size:0.7rem">
+              <span><i class="bi bi-square-fill text-info me-1"></i>GPU <b id="ixl-trunk">0</b></span>
+              <span><i class="bi bi-square-fill text-primary me-1"></i>MTP <b id="ixl-mtp">0</b></span>
+              <span><i class="bi bi-square-fill text-danger me-1"></i>NVMe <b id="ixl-nvme">0</b></span>
+              <span><i class="bi bi-square-fill text-warning me-1"></i>PLE <b id="ixl-ple">0</b></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+  </div>
+</main>
+
+<!-- ====================================================================== -->
+<!-- VIEW 2: FULL TELEMETRY & RUN HISTORY DASHBOARD                         -->
+<!-- ====================================================================== -->
+<section class="view-pane overflow-y-auto" id="view-telemetry">
+  <div class="container-fluid py-3 px-3 px-md-4">
+    <!-- 6 Responsive KPI Cards -->
+    <div class="row g-3 row-cols-1 row-cols-sm-2 row-cols-lg-3 row-cols-xxl-6 mb-3">
+      <div class="col">
+        <div class="card h-100 shadow-sm">
+          <div class="card-body">
+            <div class="d-flex justify-content-between text-body-secondary small text-uppercase mb-1">
+              <span data-i18n="card_decode">Tốc Độ Decode</span><span class="mono text-info">LIVE</span>
+            </div>
+            <div class="fs-3 fw-bold mono text-info" id="m-tps">0.00 <span class="fs-6 fw-normal">tok/s</span></div>
+            <div class="small mono text-body-secondary mt-1">
+              <div>Warm: <b class="text-success" id="m-warm-tps">0.00 tok/s</b></div>
+              <div>Peak: <b class="text-body" id="m-peak-tps">0.00</b> · <span id="m-tpot">0.0 ms/t</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col">
+        <div class="card h-100 shadow-sm">
+          <div class="card-body">
+            <div class="d-flex justify-content-between text-body-secondary small text-uppercase mb-1">
+              <span data-i18n="card_timing">Prefill &amp; Thời Gian</span><span class="mono text-success">TIMING</span>
+            </div>
+            <div class="fs-3 fw-bold mono text-success" id="m-gen-time">0.00 <span class="fs-6 fw-normal">s</span></div>
+            <div class="small mono text-body-secondary mt-1">
+              <div>Prefill: <b class="text-info" id="m-ttft">0.0 ms</b></div>
+              <div>Total: <b class="text-body" id="m-total-time">0.00 s</b> (<span id="m-tok-cnt">0</span> tok)</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col">
+        <div class="card h-100 shadow-sm">
+          <div class="card-body">
+            <div class="d-flex justify-content-between text-body-secondary small text-uppercase mb-1">
+              <span data-i18n="card_ask_ram">RAM Lúc Hỏi</span><span class="mono text-primary">MACH VM</span>
+            </div>
+            <div class="fs-3 fw-bold mono text-primary" id="m-ask-ram">-- <span class="fs-6 fw-normal">GiB</span></div>
+            <div class="small mono text-body-secondary mt-1">
+              <div>Now: <b class="text-body" id="m-cur-ram">-- GiB</b> (Peak: <span id="m-peak-ram">--</span>)</div>
+              <div>ΔRAM: <b class="text-body" id="m-delta-ram">0.0 MiB</b> · RSS: <span id="hdr-rss">--</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col">
+        <div class="card h-100 shadow-sm">
+          <div class="card-body">
+            <div class="d-flex justify-content-between text-body-secondary small text-uppercase mb-1">
+              <span>Unified Memory</span><span class="mono text-warning" id="m-res-mode">ARENAS</span>
+            </div>
+            <div class="fs-3 fw-bold mono text-warning" id="m-metal-ram">-- <span class="fs-6 fw-normal">GiB</span></div>
+            <div class="small mono text-body-secondary mt-1">
+              <div id="m-arena-split">Core -- · Exp -- · Ctx --</div>
+              <div>Ctx: <b class="text-body" id="m-ctx-len">0 / --</b></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col">
+        <div class="card h-100 shadow-sm">
+          <div class="card-body">
+            <div class="d-flex justify-content-between text-body-secondary small text-uppercase mb-1">
+              <span>Speculative Draft</span><span class="mono text-info" id="m-drafter-tag">MTP</span>
+            </div>
+            <div class="fs-3 fw-bold mono" id="m-avg-tok">0.00 <span class="fs-6 fw-normal">tok/pass</span></div>
+            <div class="small mono text-body-secondary mt-1">
+              <div>Accept: <b class="text-success" id="m-acc-pct">0.0%</b> (Tree-B: <span id="m-tree-b">0</span>)</div>
+              <div>Fast-49K: <b class="text-body" id="m-fast49k">0</b> / <span id="m-passes">0</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col">
+        <div class="card h-100 shadow-sm">
+          <div class="card-body">
+            <div class="d-flex justify-content-between text-body-secondary small text-uppercase mb-1">
+              <span>2-Class Slab &amp; NVMe</span><span class="mono text-danger">F_NOCACHE</span>
+            </div>
+            <div class="fs-3 fw-bold mono text-success" id="m-hit-rate">0.0%</div>
+            <div class="small mono text-body-secondary mt-1">
+              <div>GDSF: <b class="text-body" id="m-gdsf">0/--</b> · Bypass: <b id="m-bypass">0</b></div>
+              <div>Markov: <b id="m-markov">0</b> · SSD: <b id="m-nvme-tok">0.0 MiB/t</b></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Dual HiDPI Charts -->
+    <div class="row g-3 mb-3">
+      <div class="col-12 col-lg-6">
+        <div class="card shadow-sm h-100">
+          <div class="card-body">
+            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2 small">
+              <span class="fw-semibold" data-i18n="chart_tps_title">Biểu đồ Tốc Độ Sinh Token (tok/s)</span>
+              <span class="mono text-body-secondary" id="chart-tps-lbl">Instant: -- tok/s</span>
+            </div>
+            <canvas id="canvas-tps" class="q4-chart"></canvas>
+          </div>
+        </div>
+      </div>
+      <div class="col-12 col-lg-6">
+        <div class="card shadow-sm h-100">
+          <div class="card-body">
+            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2 small">
+              <span class="fw-semibold" data-i18n="chart_ram_title">Biểu đồ RAM Thực Tế (Phys Footprint &amp; RSS GiB)</span>
+              <span class="mono text-body-secondary" id="chart-ram-lbl">Ask: -- → Now: --</span>
+            </div>
+            <canvas id="canvas-ram" class="q4-chart"></canvas>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Full X-Ray Breakdown -->
+    <div class="card shadow-sm mb-3">
+      <div class="card-body">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2 small">
+          <span class="fw-semibold text-uppercase text-body-secondary" data-i18n="xray_title">X-Ray Độ Trễ Trung Bình Mỗi Lượt Verify (ms / pass)</span>
+          <span class="mono fw-semibold" id="xray-total-lbl">Total: 0.00 ms/pass</span>
+        </div>
+        <div class="progress-stacked mb-2" style="height:14px">
+          <div class="progress" id="xb-trunk" style="width:75%"><div class="progress-bar bg-info"></div></div>
+          <div class="progress" id="xb-mtp" style="width:12%"><div class="progress-bar bg-primary"></div></div>
+          <div class="progress" id="xb-nvme" style="width:6%"><div class="progress-bar bg-danger"></div></div>
+          <div class="progress" id="xb-ple" style="width:4%"><div class="progress-bar bg-warning"></div></div>
+          <div class="progress" id="xb-lm" style="width:2%"><div class="progress-bar bg-success"></div></div>
+          <div class="progress" id="xb-cm" style="width:1%"><div class="progress-bar bg-secondary"></div></div>
+        </div>
+        <div class="d-flex flex-wrap gap-3 small mono text-body-secondary">
+          <span><i class="bi bi-square-fill text-info me-1"></i>Trunk+MoE+QSA GPU: <b class="text-body" id="xl-trunk">0.00 ms</b></span>
+          <span><i class="bi bi-square-fill text-primary me-1"></i>MTP+BG-NVMe: <b class="text-body" id="xl-mtp">0.00 ms</b></span>
+          <span><i class="bi bi-square-fill text-danger me-1"></i>Sync NVMe Wait: <b class="text-body" id="xl-nvme">0.00 ms</b></span>
+          <span><i class="bi bi-square-fill text-warning me-1"></i>20.5B PLE N-gram: <b class="text-body" id="xl-ple">0.00 ms</b></span>
+          <span><i class="bi bi-square-fill text-success me-1"></i>LM Head: <b class="text-body" id="xl-lm">0.00 ms</b></span>
+          <span><i class="bi bi-square-fill text-secondary me-1"></i>0-Copy Commit: <b class="text-body" id="xl-cm">0.000 ms</b></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Run History Table -->
+    <div class="card shadow-sm">
+      <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <span class="fw-semibold small text-uppercase text-body-secondary" data-i18n="hist_title">Lịch Sử Đo Đạc Các Lượt Hỏi</span>
+        <div class="d-flex align-items-center gap-2">
+          <span class="badge text-bg-secondary mono" id="hist-count">0 runs</span>
+          <button class="btn btn-outline-secondary btn-sm" onclick="exportHistoryCsv()"><i class="bi bi-download me-1"></i>CSV</button>
+          <button class="btn btn-outline-danger btn-sm" onclick="clearHistory()"><i class="bi bi-trash3"></i></button>
+        </div>
+      </div>
+      <div class="table-responsive">
+        <table class="table table-hover table-sm align-middle mb-0 small">
+          <thead class="table-group-divider">
+            <tr>
+              <th>#</th>
+              <th data-i18n="th_time">Thời điểm</th>
+              <th>Mode</th>
+              <th data-i18n="th_prompt">Câu hỏi</th>
+              <th>Tokens</th>
+              <th>Prefill (TTFT)</th>
+              <th>TG Decode</th>
+              <th>Decode (Warm)</th>
+              <th>Peak</th>
+              <th>Ask RAM</th>
+              <th>Peak RAM</th>
+              <th>Δ RAM</th>
+              <th>Cache Hit</th>
+              <th>SSD I/O</th>
+            </tr>
+          </thead>
+          <tbody id="hist-body" class="mono">
+            <tr><td colspan="14" class="text-center text-body-secondary py-4" data-i18n="hist_empty">Chưa có dữ liệu — hãy gửi câu hỏi đầu tiên.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- VIEW 3: 128K CONTEXT & NIAH LAB                                        -->
+<!-- ====================================================================== -->
+<section class="view-pane overflow-y-auto" id="view-niah">
+  <div class="container-lg py-3 px-3">
+    <div class="row g-3">
+      <!-- NIAH Config Card -->
+      <div class="col-12 col-lg-5">
+        <div class="card shadow-sm h-100">
+          <div class="card-header d-flex justify-content-between align-items-center">
+            <span class="fw-semibold"><i class="bi bi-layers text-info me-2"></i><span data-i18n="niah_title">Test Context 128K (NIAH)</span></span>
+            <span class="badge text-bg-success-subtle border border-success-subtle text-success-emphasis mono" id="niah-hot-lbl">Hot RAM → 128K</span>
+          </div>
+          <div class="card-body d-flex flex-column gap-3">
+            <div>
+              <label class="form-label small fw-semibold" for="niah-len" data-i18n="niah_len_lbl">Độ dài Context (tạo trực tiếp trên Rust backend)</label>
+              <select class="form-select" id="niah-len">
+                <option value="4096">4K (4,096 tokens)</option>
+                <option value="8192">8K (8,192 tokens)</option>
+                <option value="16384">16K (16,384 tokens)</option>
+                <option value="32768">32K (32,768 tokens)</option>
+                <option value="65536">64K (65,536 tokens)</option>
+                <option value="130048" selected>128K (130,048 tokens • Max)</option>
+              </select>
+            </div>
+
+            <div>
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <label class="form-label small fw-semibold mb-0" for="niah-depth" data-i18n="niah_depth_lbl">Vị trí chôn mật mã</label>
+                <span class="badge text-bg-primary mono" id="niah-depth-val">50%</span>
+              </div>
+              <input type="range" class="form-range" id="niah-depth" min="5" max="95" step="5" value="50"
+                     oninput="document.getElementById('niah-depth-val').textContent=this.value+'%'" />
+              <div class="d-flex gap-1">
+                <button class="btn btn-outline-secondary btn-sm flex-fill" onclick="setNiahDepth(15)">15%</button>
+                <button class="btn btn-outline-secondary btn-sm flex-fill" onclick="setNiahDepth(50)">50%</button>
+                <button class="btn btn-outline-secondary btn-sm flex-fill" onclick="setNiahDepth(85)">85%</button>
+              </div>
+            </div>
+
+            <div>
+              <label class="form-label small fw-semibold" for="niah-key" data-i18n="niah_key_lbl">Mật mã bí mật (Needle Passcode)</label>
+              <input type="text" class="form-control mono" id="niah-key" value="QWEN4-128K-M3PRO-9942" />
+            </div>
+
+            <div class="row g-2">
+              <div class="col-6">
+                <label class="form-label small fw-semibold">Prefill Mode</label>
+                <select class="form-select form-select-sm" id="niah-prefill-mode" onchange="syncPrefillUI(this.value)">
+                  <option value="normal" selected>Exact (ε=0)</option>
+                  <option value="turbo">Adaptive (ε=0.001)</option>
+                  <option value="ultra">Ultra-Turbo</option>
+                </select>
+              </div>
+              <div class="col-6">
+                <label class="form-label small fw-semibold">Reasoning</label>
+                <select class="form-select form-select-sm" id="niah-reasoning" onchange="syncReasoningUI(this.value)">
+                  <option value="low" selected>Low</option>
+                  <option value="high">High</option>
+                  <option value="off">Off</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="d-grid gap-2 mt-auto">
+              <button class="btn btn-primary" id="btn-niah" onclick="runNiahTest()">
+                <i class="bi bi-rocket-takeoff me-1"></i><span data-i18n="btn_run_niah">Chạy Test Context NIAH</span>
+              </button>
+              <button class="btn btn-danger d-none" id="btn-niah-stop" onclick="stopQuery()">
+                <i class="bi bi-stop-circle me-1"></i><span data-i18n="btn_stop">Dừng</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live NIAH Result & Long Document Card -->
+      <div class="col-12 col-lg-7 d-flex flex-column gap-3">
+        <div class="card shadow-sm">
+          <div class="card-header d-flex justify-content-between align-items-center">
+            <span class="fw-semibold"><i class="bi bi-clipboard2-pulse text-success me-2"></i><span data-i18n="niah_status_title">Tiến độ Prefill &amp; Kết quả NIAH</span></span>
+            <span class="badge text-bg-secondary mono" id="niah-status-badge">IDLE</span>
+          </div>
+          <div class="card-body">
+            <div class="d-flex justify-content-between small mono mb-1">
+              <span class="text-info" id="niah-prog-lbl">Sẵn sàng chạy NIAH...</span>
+              <span class="text-body-secondary" id="niah-prog-eta">--</span>
+            </div>
+            <div class="progress mb-3" style="height:10px">
+              <div class="progress-bar progress-bar-striped bg-info" id="niah-prog-bar" style="width:0%"></div>
+            </div>
+            <div class="row g-2 text-center mono small mb-3">
+              <div class="col-6 col-sm-3"><div class="border rounded p-2 bg-body-tertiary"><div class="text-body-secondary" style="font-size:0.68rem">COLD RAM</div><b class="text-warning" id="niah-cold">0.0 MiB</b></div></div>
+              <div class="col-6 col-sm-3"><div class="border rounded p-2 bg-body-tertiary"><div class="text-body-secondary" style="font-size:0.68rem">SWAP-IN</div><b class="text-info" id="niah-swapin">0 pg</b></div></div>
+              <div class="col-6 col-sm-3"><div class="border rounded p-2 bg-body-tertiary"><div class="text-body-secondary" style="font-size:0.68rem">LSE SKIPS</div><b class="text-success" id="niah-lse">0%</b></div></div>
+              <div class="col-6 col-sm-3"><div class="border rounded p-2 bg-body-tertiary"><div class="text-body-secondary" style="font-size:0.68rem">SSD WRITE</div><b class="text-success" id="niah-ssd">0B</b></div></div>
+            </div>
+            <div id="niah-lab-verdict" class="alert d-none mono small mb-2"></div>
+            <div class="border rounded p-3 bg-body-tertiary md-body" id="niah-lab-output" style="min-height:110px;max-height:280px;overflow-y:auto">
+              <span class="text-body-secondary small">Kết quả câu trả lời của model sẽ xuất hiện trực tiếp ở đây và được lưu trong Chat + Run History.</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Long File Upload Card -->
+        <div class="card shadow-sm">
+          <div class="card-header fw-semibold">
+            <i class="bi bi-file-earmark-text text-warning me-2"></i><span data-i18n="doc_title">Phân tích Tài liệu dài (≤ 128K tokens)</span>
+          </div>
+          <div class="card-body d-flex flex-column gap-2">
+            <p class="small text-body-secondary mb-1" data-i18n="doc_sub">Nạp file mã nguồn, log hoặc văn bản (.txt, .md, .rs, .py, .json, .log ≤ 7 MiB) để nạp thẳng vào Chat.</p>
+            <div class="d-flex flex-wrap gap-2">
+              <button class="btn btn-outline-primary btn-sm" onclick="document.getElementById('file-upload').click()">
+                <i class="bi bi-upload me-1"></i><span data-i18n="btn_pick_file">Chọn file từ máy...</span>
+              </button>
+              <button class="btn btn-outline-secondary btn-sm" onclick="switchView('chat')">
+                <i class="bi bi-chat-dots me-1"></i><span data-i18n="btn_go_chat">Mở khung Chat</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- VIEW 4: OPENAI-COMPATIBLE API EXPLORER & LIVE TESTER                   -->
+<!-- ====================================================================== -->
+<section class="view-pane overflow-y-auto" id="view-openai">
+  <div class="container-lg py-3 px-3">
+    <div class="row g-3">
+
+      <!-- Endpoint Overview -->
+      <div class="col-12 col-lg-5">
+        <div class="card shadow-sm h-100">
+          <div class="card-header d-flex justify-content-between align-items-center">
+            <span class="fw-semibold"><i class="bi bi-braces-asterisk text-info me-2"></i>OpenAI-Compatible API</span>
+            <span class="badge text-bg-success">READY</span>
+          </div>
+          <div class="card-body d-flex flex-column gap-3">
+            <div>
+              <label class="form-label small fw-semibold mb-1">Base URL</label>
+              <div class="input-group input-group-sm">
+                <input type="text" class="form-control mono" id="oai-base-url" readonly />
+                <button class="btn btn-outline-primary" onclick="copyText(document.getElementById('oai-base-url').value)">
+                  <i class="bi bi-clipboard"></i>
+                </button>
+              </div>
+            </div>
+            <div class="row g-2">
+              <div class="col-6">
+                <label class="form-label small fw-semibold mb-1">Model ID</label>
+                <div class="input-group input-group-sm">
+                  <input type="text" class="form-control mono" id="oai-model-id" readonly value="qwen4-35b-a3b" />
+                  <button class="btn btn-outline-secondary" onclick="copyText(document.getElementById('oai-model-id').value)">
+                    <i class="bi bi-clipboard"></i>
+                  </button>
+                </div>
+              </div>
+              <div class="col-6">
+                <label class="form-label small fw-semibold mb-1">API Key (Local)</label>
+                <div class="input-group input-group-sm">
+                  <input type="text" class="form-control mono" id="oai-api-key" readonly value="sk-local-qwen4" />
+                  <button class="btn btn-outline-secondary" onclick="copyText('sk-local-qwen4')">
+                    <i class="bi bi-clipboard"></i>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div class="small fw-semibold mb-2" data-i18n="oai_routes">Endpoints được hỗ trợ</div>
+              <ul class="list-group list-group-flush border rounded small mono">
+                <li class="list-group-item d-flex justify-content-between align-items-center">
+                  <span><span class="badge text-bg-success me-2">GET</span>/v1/models</span>
+                  <span class="text-body-secondary">List models</span>
+                </li>
+                <li class="list-group-item d-flex justify-content-between align-items-center">
+                  <span><span class="badge text-bg-primary me-2">POST</span>/v1/chat/completions</span>
+                  <span class="text-body-secondary">SSE + JSON</span>
+                </li>
+                <li class="list-group-item d-flex justify-content-between align-items-center">
+                  <span><span class="badge text-bg-primary me-2">POST</span>/v1/completions</span>
+                  <span class="text-body-secondary">Raw prompt</span>
+                </li>
+                <li class="list-group-item d-flex justify-content-between align-items-center">
+                  <span><span class="badge text-bg-info me-2">GET</span>/health</span>
+                  <span class="text-body-secondary">Healthcheck</span>
+                </li>
+              </ul>
+            </div>
+
+            <div class="alert alert-info small mb-0 py-2">
+              <i class="bi bi-info-circle me-1"></i>
+              Hỗ trợ <code>stream: true/false</code>, <code>reasoning_content</code>, <code>reasoning_effort</code> (<code>off</code>/<code>low</code>/<code>high</code>), <code>stop</code>, <code>stream_options.include_usage</code>, <code>timings</code>, và tự động tái sử dụng <b>KV Prefix Cache</b> cho hội thoại nhiều lượt.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live OpenAI Tester -->
+      <div class="col-12 col-lg-7">
+        <div class="card shadow-sm h-100">
+          <div class="card-header d-flex justify-content-between align-items-center">
+            <span class="fw-semibold"><i class="bi bi-terminal text-primary me-2"></i><span data-i18n="oai_tester">Test trực tiếp OpenAI API</span></span>
+            <span class="mono small text-body-secondary" id="oai-test-meta">Ready</span>
+          </div>
+          <div class="card-body d-flex flex-column gap-2">
+            <textarea class="form-control form-control-sm" id="oai-test-prompt" rows="2">Trả lời ngắn gọn trong 2 câu: OpenAI-compatible API của Qwen4-35B-A3B đang chạy tốt chứ?</textarea>
+            <div class="row g-2 align-items-center">
+              <div class="col-6 col-sm-3">
+                <select class="form-select form-select-sm" id="oai-test-reasoning">
+                  <option value="off" selected>Reasoning: Off</option>
+                  <option value="low">Reasoning: Low</option>
+                  <option value="high">Reasoning: High</option>
+                </select>
+              </div>
+              <div class="col-6 col-sm-3">
+                <input type="number" class="form-control form-control-sm mono" id="oai-test-max" value="128" min="8" max="4096" title="max_tokens" />
+              </div>
+              <div class="col-6 col-sm-3">
+                <div class="form-check form-switch mb-0 small">
+                  <input class="form-check-input" type="checkbox" id="oai-test-stream" checked />
+                  <label class="form-check-label" for="oai-test-stream">stream: true</label>
+                </div>
+              </div>
+              <div class="col-6 col-sm-3 d-grid">
+                <button class="btn btn-outline-secondary btn-sm" onclick="testOpenAiModels()">GET /v1/models</button>
+              </div>
+            </div>
+            <div class="d-flex gap-2 flex-wrap">
+              <button class="btn btn-primary btn-sm flex-fill" id="btn-oai-send" onclick="testOpenAiChat()">
+                <i class="bi bi-play-fill me-1"></i>POST /v1/chat/completions
+              </button>
+              <button class="btn btn-outline-info btn-sm" id="btn-oai-bench" onclick="runConcurrentAbBench()">
+                <i class="bi bi-speedometer2 me-1"></i>A/B Đa luồng (Auto 8→6 vs Top-8)
+              </button>
+              <button class="btn btn-outline-danger btn-sm d-none" id="btn-oai-stop" onclick="stopOpenAiTest()">
+                <i class="bi bi-stop-fill"></i>
+              </button>
+            </div>
+            <pre class="border rounded p-2 bg-body-tertiary mono small mb-0 flex-grow-1" id="oai-test-out" style="min-height:190px;max-height:320px;overflow:auto;white-space:pre-wrap">Bấm "GET /v1/models" hoặc "POST /v1/chat/completions" để kiểm tra trực tiếp...</pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- Ready-to-copy Client Code Snippets -->
+      <div class="col-12">
+        <div class="card shadow-sm">
+          <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2 pb-0 border-bottom-0">
+            <ul class="nav nav-tabs card-header-tabs" role="tablist">
+              <li class="nav-item"><button class="nav-link active small" data-bs-toggle="tab" data-bs-target="#snip-curl" type="button">cURL</button></li>
+              <li class="nav-item"><button class="nav-link small" data-bs-toggle="tab" data-bs-target="#snip-python" type="button">Python (openai)</button></li>
+              <li class="nav-item"><button class="nav-link small" data-bs-toggle="tab" data-bs-target="#snip-js" type="button">Node.js / TS</button></li>
+              <li class="nav-item"><button class="nav-link small" data-bs-toggle="tab" data-bs-target="#snip-apps" type="button">Open WebUI / Cline / Cursor</button></li>
+            </ul>
+            <button class="btn btn-outline-secondary btn-sm mb-2" onclick="copyActiveSnippet()">
+              <i class="bi bi-clipboard me-1"></i>Copy
+            </button>
+          </div>
+          <div class="card-body tab-content p-0">
+            <div class="tab-pane fade show active" id="snip-curl">
+              <pre class="m-0 p-3 mono small" style="background:var(--q4-code-bg);color:var(--q4-code-fg);overflow-x:auto" id="code-curl"></pre>
+            </div>
+            <div class="tab-pane fade" id="snip-python">
+              <pre class="m-0 p-3 mono small" style="background:var(--q4-code-bg);color:var(--q4-code-fg);overflow-x:auto" id="code-python"></pre>
+            </div>
+            <div class="tab-pane fade" id="snip-js">
+              <pre class="m-0 p-3 mono small" style="background:var(--q4-code-bg);color:var(--q4-code-fg);overflow-x:auto" id="code-js"></pre>
+            </div>
+            <div class="tab-pane fade" id="snip-apps">
+              <pre class="m-0 p-3 mono small" style="background:var(--q4-code-bg);color:var(--q4-code-fg);overflow-x:auto" id="code-apps"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+</section>
+
+<!-- Bootstrap Toast Feedback -->
+<div class="toast-container position-fixed bottom-0 end-0 p-3" style="z-index:1090">
+  <div id="q4-toast" class="toast align-items-center text-bg-dark border-0" role="alert">
+    <div class="d-flex">
+      <div class="toast-body small" id="q4-toast-body">Copied!</div>
+      <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button>
+    </div>
+  </div>
+</div>
+
+<script>
+const PRESETS = [
+  'Một người có 3 chiếc hộp: Hộp A dán nhãn "Táo", Hộp B dán nhãn "Cam", Hộp C dán nhãn "Táo & Cam". Cả 3 nhãn đều dán SAI. Bạn chỉ được lấy đúng 1 quả từ 1 hộp duy nhất mà không nhìn vào bên trong. Hãy chỉ ra cách xác định chính xác từng hộp và giải thích ngắn gọn bằng tiếng Việt.',
+  'Viết hàm binary_search tổng quát bằng Rust cho slice đã sắp xếp kèm 2 unit test và bảng độ phức tạp bằng tiếng Việt.',
+  'Tiếp tục viết hàm merge_sorted_slices bằng Rust gộp 2 slice đã sắp xếp thành Vec<T> kèm unit test và giải thích ngắn gọn bằng tiếng Việt.',
+  'Có bao nhiêu số nguyên dương có 4 chữ số đôi một khác nhau được lập từ các chữ số {0, 1, 2, 3, 4, 5} và chia hết cho 5? Trình bày từng bước rõ ràng bằng tiếng Việt.',
+  'Giải thích ngắn gọn bằng tiếng Việt vì sao kiến trúc Unified Memory của Apple Silicon kết hợp Metal 3.1, 2-Class Slab GDSF và NVMe F_NOCACHE giúp chạy Qwen4-35B-A3B nhanh với RAM linh hoạt.'
+];
+
+const I18N = {
+  vi: {
+    tab_chat: 'Chat', tab_telemetry: 'Telemetry', tab_telemetry_short: 'Đo', tab_niah: '128K Lab',
+    controls_title: 'Cấu hình Inference', open_docs: 'Chi tiết →', sec_params: 'Tham số Model',
+    lbl_reasoning: 'Reasoning / Thinking', lbl_prefill_mode: 'Chế độ Prefill', lbl_vision_mode: 'Chế độ Vision / Ảnh',
+    lbl_full_eos: 'Full đến EOS (≤128K)', lbl_keep_ctx: 'Giữ Context đa lượt',
+    sec_presets: 'Câu hỏi mẫu nhanh', btn_new_chat: 'Cuộc trò chuyện mới (Xoá KV)',
+    welcome_title: 'Trò chuyện & Đo hiệu năng LLM thời gian thực',
+    welcome_sub: 'Hỗ trợ Thinking (<think>), Vision Hybrid (ANE OCR ∥ Layer-Stream ViT), Context 128K (0B SSD Write), và OpenAI API (/v1).',
+    btn_image: 'Ảnh', btn_attach: 'Nạp file', btn_clear_short: 'Mới', btn_send: 'Gửi', btn_stop: 'Dừng',
+    inspector_title: 'Telemetry Thời Gian Thực', card_decode: 'Tốc Độ Decode',
+    card_timing: 'Prefill & Thời Gian', card_ask_ram: 'RAM Lúc Hỏi',
+    chart_tps_title: 'Biểu đồ Tốc Độ Sinh Token (tok/s)',
+    chart_ram_title: 'Biểu đồ RAM Thực Tế (Phys Footprint & RSS GiB)',
+    xray_title: 'X-Ray Độ Trễ Trung Bình Mỗi Lượt Verify (ms / pass)',
+    hist_title: 'Lịch Sử Đo Đạc Các Lượt Hỏi', th_time: 'Thời điểm', th_prompt: 'Câu hỏi',
+    hist_empty: 'Chưa có dữ liệu — hãy gửi câu hỏi đầu tiên.',
+    niah_title: 'Test Context 128K (NIAH)', niah_len_lbl: 'Độ dài Context (tạo trực tiếp trên Rust backend)',
+    niah_depth_lbl: 'Vị trí chôn mật mã', niah_key_lbl: 'Mật mã bí mật (Needle Passcode)',
+    btn_run_niah: 'Chạy Test Context NIAH', niah_status_title: 'Tiến độ Prefill & Kết quả NIAH',
+    doc_title: 'Phân tích Tài liệu dài (≤ 128K tokens)',
+    doc_sub: 'Nạp file mã nguồn, log hoặc văn bản (.txt, .md, .rs, .py, .json, .log ≤ 7 MiB) vào Chat.',
+    btn_pick_file: 'Chọn file từ máy...', btn_go_chat: 'Mở khung Chat',
+    oai_routes: 'Endpoints được hỗ trợ', oai_tester: 'Test trực tiếp OpenAI API'
+  },
+  en: {
+    tab_chat: 'Chat', tab_telemetry: 'Telemetry', tab_telemetry_short: 'Stats', tab_niah: '128K Lab',
+    controls_title: 'Inference Controls', open_docs: 'Docs →', sec_params: 'Model Parameters',
+    lbl_reasoning: 'Reasoning / Thinking', lbl_prefill_mode: 'Prefill Mode', lbl_vision_mode: 'Vision / Image Mode',
+    lbl_full_eos: 'Full until EOS (≤128K)', lbl_keep_ctx: 'Keep Multi-Turn Context',
+    sec_presets: 'Quick Presets', btn_new_chat: 'New Chat (Clear KV)',
+    welcome_title: 'Real-Time LLM Chat & Telemetry Studio',
+    welcome_sub: 'Native Thinking (<think>), Hybrid Vision (ANE OCR ∥ Layer-Stream ViT), 128K Context (0B SSD Write), and OpenAI API (/v1).',
+    btn_image: 'Image', btn_attach: 'Attach', btn_clear_short: 'New', btn_send: 'Send', btn_stop: 'Stop',
+    inspector_title: 'Live Telemetry', card_decode: 'Decode Speed',
+    card_timing: 'Prefill & Timing', card_ask_ram: 'RAM at Ask',
+    chart_tps_title: 'Real-Time Token Throughput (tok/s)',
+    chart_ram_title: 'Real-Time Unified Memory (Phys Footprint & RSS GiB)',
+    xray_title: 'X-Ray Average Latency per Verify Pass (ms / pass)',
+    hist_title: 'Run History & Telemetry Log', th_time: 'Time', th_prompt: 'Prompt',
+    hist_empty: 'No runs yet — send your first prompt to record metrics.',
+    niah_title: '128K Context Lab (NIAH)', niah_len_lbl: 'Exact Context Length (generated on Rust backend)',
+    niah_depth_lbl: 'Needle Insertion Depth', niah_key_lbl: 'Secret Passcode (Needle)',
+    btn_run_niah: 'Run NIAH Context Test', niah_status_title: 'Prefill Progress & NIAH Verdict',
+    doc_title: 'Long Document Analyzer (≤ 128K tokens)',
+    doc_sub: 'Load source code, logs, or text (.txt, .md, .rs, .py, .json, .log ≤ 7 MiB) straight into Chat.',
+    btn_pick_file: 'Choose local file...', btn_go_chat: 'Open Chat',
+    oai_routes: 'Supported Endpoints', oai_tester: 'Interactive OpenAI API Tester'
+  }
+};
+
+let curLang = 'vi';
+let curTheme = 'dark';
+let curView = 'chat';
+let isGenerating = false;
+let activeAbortCtrl = null;
+let oaiAbortCtrl = null;
+let hasChatTurn = false;
+let queryHistory = [];
+let maxSeqCap = 131072;
+let sysTotalGib = 18;
+let budgetGib = 0;
+let lastGdsfCap = 0;
+let serverModelId = 'qwen4-35b-a3b';
+
+let tpsSeries = [];
+let overallSeries = [];
+let physRamSeries = [];
+let rssRamSeries = [];
+let askRamBaseline = 0;
+
+let activeTurn = null;
+let pendingImages = [];
+let mmprojPresent = true;
+let renderQueued = false;
+let prefillTickId = null;
+let prefillStartPerf = 0;
+let codeBlocksMap = new Map();
+let codeBlockSeq = 0;
+
+function safeStoreGet(k, defVal) {
+  try { return localStorage.getItem(k) || defVal; } catch (_) { return defVal; }
+}
+function safeStoreSet(k, v) {
+  try { localStorage.setItem(k, v); } catch (_) {}
+}
+
+function showToast(msg) {
+  const el = document.getElementById('q4-toast');
+  document.getElementById('q4-toast-body').textContent = msg;
+  if (window.bootstrap && window.bootstrap.Toast) {
+    window.bootstrap.Toast.getOrCreateInstance(el, { delay: 1800 }).show();
+  }
+}
+
+function copyText(txt, label) {
+  if (!txt) return;
+  navigator.clipboard.writeText(txt).then(() => {
+    showToast(label || (curLang === 'vi' ? 'Đã sao chép vào Clipboard!' : 'Copied to clipboard!'));
+  }).catch(() => {});
+}
+
+function closeMobileDrawers() {
+  if (!window.bootstrap || !window.bootstrap.Offcanvas) return;
+  ['controlsOffcanvas', 'telemetryOffcanvas'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      const inst = window.bootstrap.Offcanvas.getInstance(el);
+      if (inst) inst.hide();
+    }
+  });
+}
+
+function applyTheme(theme) {
+  curTheme = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-bs-theme', curTheme);
+  document.getElementById('icon-theme').className = curTheme === 'dark' ? 'bi bi-sun' : 'bi bi-moon-stars';
+  safeStoreSet('q4_theme', curTheme);
+  redrawAllCharts();
+}
+
+function toggleTheme() {
+  applyTheme(curTheme === 'dark' ? 'light' : 'dark');
+}
+
+function applyLang(lang) {
+  curLang = lang === 'en' ? 'en' : 'vi';
+  document.documentElement.lang = curLang;
+  document.getElementById('btn-lang').textContent = curLang.toUpperCase();
+  const dict = I18N[curLang];
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    const key = el.getAttribute('data-i18n');
+    if (dict[key]) el.textContent = dict[key];
+  });
+  document.getElementById('prompt-input').placeholder = curLang === 'vi'
+    ? 'Hỏi Qwen4-35B-A3B... (kéo-thả/dán ảnh Cmd+V hoặc file .txt/.rs/.md vào đây)'
+    : 'Ask Qwen4-35B-A3B... (drag/drop or Cmd+V paste images, or .txt/.rs/.md files)';
+  document.getElementById('composer-hint').textContent = curLang === 'vi'
+    ? 'Enter gửi • Shift+Enter xuống dòng • Cmd+V dán ảnh'
+    : 'Enter to send • Shift+Enter for newline • Cmd+V paste image';
+  safeStoreSet('q4_lang', curLang);
+}
+
+function toggleLang() {
+  applyLang(curLang === 'vi' ? 'en' : 'vi');
+}
+
+function switchView(view) {
+  curView = view;
+  document.querySelectorAll('.view-pane').forEach(el => el.classList.remove('active'));
+  const target = document.getElementById('view-' + view);
+  if (target) target.classList.add('active');
+  document.querySelectorAll('[data-view]').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-view') === view);
+  });
+  if (view === 'telemetry' || view === 'chat') {
+    requestAnimationFrame(redrawAllCharts);
+  }
+}
+
+function syncReasoningUI(val) {
+  const v = (val === 'high' || val === 'off') ? val : 'low';
+  document.getElementById('opt-reasoning').value = v;
+  const nr = document.getElementById('niah-reasoning');
+  if (nr) nr.value = v;
+  ['low', 'high', 'off'].forEach(k => {
+    const b = document.getElementById('q-r-' + k);
+    if (b) b.classList.toggle('active', k === v);
+  });
+  updateHudMode();
+}
+
+function syncPrefillUI(val) {
+  const v = (val === 'turbo' || val === 'ultra') ? val : 'normal';
+  document.getElementById('opt-prefill-mode').value = v;
+  const qp = document.getElementById('q-prefill');
+  if (qp) qp.value = v;
+  const np = document.getElementById('niah-prefill-mode');
+  if (np) np.value = v;
+  updateHudMode();
+}
+
+function syncVisionModeUI(val) {
+  const v = (val === 'ocr' || val === 'vit') ? val : 'hybrid';
+  const s1 = document.getElementById('opt-vision-mode');
+  const s2 = document.getElementById('q-vision-mode');
+  if (s1) s1.value = v;
+  if (s2) s2.value = v;
+  safeStoreSet('q4_vision_mode', v);
+}
+
+function updateHudMode() {
+  const topk = document.getElementById('opt-topk').value || '6';
+  const r = (document.getElementById('opt-reasoning').value || 'low').toUpperCase();
+  const pm = document.getElementById('opt-prefill-mode').value || 'normal';
+  const pmTag = pm === 'ultra' ? 'ULTRA' : (pm === 'turbo' ? 'ADAPTIVE' : 'EXACT');
+  const kTag = topk === 'auto' ? 'Auto 8→6' : `Top-${topk}`;
+  document.getElementById('hud-mode').textContent = `${kTag} · ${r} · ${pmTag}`;
+}
+
+function toggleFullTok() {
+  const full = document.getElementById('opt-full-tok').checked;
+  const inp = document.getElementById('opt-max-tok');
+  inp.disabled = full;
+}
+
+function setNiahDepth(val) {
+  document.getElementById('niah-depth').value = String(val);
+  document.getElementById('niah-depth-val').textContent = val + '%';
+}
+
+function applyPreset(i) {
+  const ta = document.getElementById('prompt-input');
+  ta.value = PRESETS[i] || '';
+  autoGrowTextarea(ta);
+  switchView('chat');
+  ta.focus();
+}
+
+function runPresetNow(i) {
+  applyPreset(i);
+  runQuery();
+}
+
+function autoGrowTextarea(el) {
+  el.style.height = 'auto';
+  el.style.height = Math.min(180, Math.max(44, el.scrollHeight)) + 'px';
+}
+
+function fmtDuration(sec) {
+  if (!isFinite(sec) || sec < 0) return '0.0s';
+  if (sec < 60) return sec.toFixed(1) + 's';
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderInlineMd(line) {
+  let out = escapeHtml(line);
+  out = out.replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>');
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  return out;
+}
+
+function renderMarkdown(md) {
+  if (!md) return '';
+  const parts = [];
+  const fenceRe = /```([^\n`]*)\n([\s\S]*?)(?:```|$)/g;
+  let lastIdx = 0;
+  let m;
+  while ((m = fenceRe.exec(md)) !== null) {
+    if (m.index > lastIdx) parts.push({ type: 'text', val: md.slice(lastIdx, m.index) });
+    parts.push({ type: 'code', lang: (m[1] || 'code').trim(), val: m[2] });
+    lastIdx = fenceRe.lastIndex;
+  }
+  if (lastIdx < md.length) parts.push({ type: 'text', val: md.slice(lastIdx) });
+
+  let html = '';
+  for (const part of parts) {
+    if (part.type === 'code') {
+      const cid = ++codeBlockSeq;
+      codeBlocksMap.set(cid, part.val);
+      html += `<div class="code-wrap"><div class="code-hdr mono"><span>${escapeHtml(part.lang)}</span><button class="btn btn-outline-light btn-sm py-0 px-2" style="font-size:0.7rem" onclick="copyCodeBlock(${cid}, this)"><i class="bi bi-clipboard me-1"></i>Copy</button></div><pre>${escapeHtml(part.val)}</pre></div>`;
+      continue;
+    }
+    const lines = part.val.split('\n');
+    let inUl = false, inOl = false, para = [];
+    const flushPara = () => {
+      if (para.length) {
+        html += '<p>' + para.map(renderInlineMd).join('<br>') + '</p>';
+        para = [];
+      }
+    };
+    const closeLists = () => {
+      if (inUl) { html += '</ul>'; inUl = false; }
+      if (inOl) { html += '</ol>'; inOl = false; }
+    };
+
+    for (let li = 0; li < lines.length; li++) {
+      const ln = lines[li].trimEnd();
+      if (!ln.trim()) {
+        flushPara(); closeLists(); continue;
+      }
+      // Markdown table detection (`| a | b |` followed by `|---|---|`)
+      if (ln.includes('|') && li + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]+\s*$/.test(lines[li + 1])) {
+        flushPara(); closeLists();
+        const parseRow = (rowStr) => rowStr.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+        const headers = parseRow(ln);
+        li += 2;
+        let tHtml = '<div class="table-responsive my-2"><table class="table table-sm table-bordered table-striped mb-0 small"><thead><tr>';
+        headers.forEach(h => { tHtml += `<th>${renderInlineMd(h)}</th>`; });
+        tHtml += '</tr></thead><tbody>';
+        while (li < lines.length && lines[li].includes('|') && lines[li].trim()) {
+          const cells = parseRow(lines[li]);
+          tHtml += '<tr>';
+          headers.forEach((_, ci) => { tHtml += `<td>${renderInlineMd(cells[ci] || '')}</td>`; });
+          tHtml += '</tr>';
+          li++;
+        }
+        li--;
+        tHtml += '</tbody></table></div>';
+        html += tHtml;
+        continue;
+      }
+      const hm = ln.match(/^(#{1,4})\s+(.*)$/);
+      if (hm) {
+        flushPara(); closeLists();
+        const lvl = hm[1].length;
+        html += `<h${lvl}>${renderInlineMd(hm[2])}</h${lvl}>`;
+        continue;
+      }
+      if (/^---+$/.test(ln.trim())) {
+        flushPara(); closeLists();
+        html += '<hr class="my-2">';
+        continue;
+      }
+      const bq = ln.match(/^>\s?(.*)$/);
+      if (bq) {
+        flushPara(); closeLists();
+        html += `<blockquote>${renderInlineMd(bq[1])}</blockquote>`;
+        continue;
+      }
+      const ul = ln.match(/^\s*[-*•]\s+(.*)$/);
+      if (ul) {
+        flushPara();
+        if (inOl) { html += '</ol>'; inOl = false; }
+        if (!inUl) { html += '<ul>'; inUl = true; }
+        html += `<li>${renderInlineMd(ul[1])}</li>`;
+        continue;
+      }
+      const ol = ln.match(/^\s*\d+[.)]\s+(.*)$/);
+      if (ol) {
+        flushPara();
+        if (inUl) { html += '</ul>'; inUl = false; }
+        if (!inOl) { html += '<ol>'; inOl = true; }
+        html += `<li>${renderInlineMd(ol[1])}</li>`;
+        continue;
+      }
+      closeLists();
+      para.push(ln);
+    }
+    flushPara();
+    closeLists();
+  }
+  return html;
+}
+
+function copyCodeBlock(cid, btn) {
+  const txt = codeBlocksMap.get(cid) || '';
+  copyText(txt);
+  if (btn) {
+    const old = btn.innerHTML;
+    btn.innerHTML = '<i class="bi bi-check2 me-1"></i>Copied';
+    setTimeout(() => { btn.innerHTML = old; }, 1200);
+  }
+}
+
+function stripPartialCloseTag(text) {
+  const tag = '</think>';
+  for (let len = tag.length - 1; len >= 1; len--) {
+    if (text.endsWith(tag.slice(0, len))) return text.slice(0, text.length - len);
+  }
+  return text;
+}
+
+function parseThinkAndAnswer(raw, reasoningEffort) {
+  if (reasoningEffort !== 'off') {
+    const clean = raw.startsWith('<think>') ? raw.slice(7) : raw;
+    const closeIdx = clean.indexOf('</think>');
+    if (closeIdx === -1) {
+      return { hasThink: true, inThink: true, thinking: stripPartialCloseTag(clean), answer: '' };
+    }
+    return {
+      hasThink: true, inThink: false,
+      thinking: clean.slice(0, closeIdx).trim(),
+      answer: clean.slice(closeIdx + 8).replace(/^\s+/, '')
+    };
+  }
+  const trimmedStart = raw.trimStart();
+  if (trimmedStart.startsWith('<think>')) {
+    const body = trimmedStart.slice(7);
+    const closeIdx = body.indexOf('</think>');
+    if (closeIdx === -1) {
+      return { hasThink: true, inThink: true, thinking: stripPartialCloseTag(body), answer: '' };
+    }
+    return {
+      hasThink: true, inThink: false,
+      thinking: body.slice(0, closeIdx).trim(),
+      answer: body.slice(closeIdx + 8).replace(/^\s+/, '')
+    };
+  }
+  return { hasThink: false, inThink: false, thinking: '', answer: raw };
+}
+
+/* Image Attachments (Picker, Drag-and-Drop, Clipboard Paste Cmd+V) */
+function isImageFile(f) {
+  if (!f) return false;
+  if (f.type && f.type.startsWith('image/')) return true;
+  return /\.(png|jpe?g|webp|heic|heif|bmp|gif|tiff?)$/i.test(f.name || '');
+}
+
+function renderPendingImages() {
+  const bar = document.getElementById('pending-images-bar');
+  if (!bar) return;
+  if (pendingImages.length === 0) {
+    bar.classList.add('d-none');
+    bar.innerHTML = '';
+    return;
+  }
+  bar.classList.remove('d-none');
+  let html = pendingImages.map((img, idx) => `
+    <div class="img-chip">
+      <img src="${img.dataUrl}" alt="${escapeHtml(img.name)}" />
+      <div class="min-w-0 flex-grow-1">
+        <div class="small text-truncate fw-semibold" style="font-size:0.74rem">${escapeHtml(img.name)}</div>
+        <div class="mono text-body-secondary" style="font-size:0.66rem">${(img.size / 1024).toFixed(0)} KB</div>
+      </div>
+      <button type="button" class="btn btn-link btn-sm text-danger p-0 ms-1" onclick="removePendingImage(${idx})" title="Remove">
+        <i class="bi bi-x-lg"></i>
+      </button>
+    </div>
+  `).join('');
+  if (pendingImages.length > 1) {
+    html += `<button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size:0.72rem" onclick="clearPendingImages()">${curLang === 'vi' ? 'Xoá tất cả' : 'Clear all'}</button>`;
+  }
+  bar.innerHTML = html;
+}
+
+function removePendingImage(idx) {
+  pendingImages.splice(idx, 1);
+  renderPendingImages();
+}
+
+function clearPendingImages() {
+  pendingImages = [];
+  renderPendingImages();
+}
+
+function addImageFiles(fileList) {
+  if (!fileList || fileList.length === 0) return;
+  const files = Array.from(fileList).filter(isImageFile);
+  for (const f of files) {
+    if (pendingImages.length >= 4) {
+      showToast(curLang === 'vi' ? 'Tối đa 4 ảnh mỗi lượt hỏi.' : 'Maximum 4 images per turn.');
+      break;
+    }
+    if (f.size > 12 * 1024 * 1024) {
+      showToast(curLang === 'vi' ? `Ảnh "${f.name}" > 12 MiB.` : `Image "${f.name}" exceeds 12 MiB.`);
+      continue;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (pendingImages.length >= 4) return;
+      pendingImages.push({
+        name: f.name || `clipboard-${Date.now()}.png`,
+        size: f.size || 0,
+        dataUrl: String(reader.result || '')
+      });
+      renderPendingImages();
+      switchView('chat');
+      document.getElementById('prompt-input').focus();
+    };
+    reader.readAsDataURL(f);
+  }
+}
+
+function loadImageFiles(ev) {
+  addImageFiles(ev.target.files);
+  ev.target.value = '';
+}
+
+/* File load & Drag-and-drop */
+function handleDroppedOrPickedFile(f) {
+  if (!f) return;
+  if (isImageFile(f)) {
+    addImageFiles([f]);
+    return;
+  }
+  if (f.size > 7 * 1024 * 1024) {
+    showToast(curLang === 'vi'
+      ? 'File > 7 MiB (~1.5M tokens). Hãy chọn file ≤ 7 MiB (~128K tok).'
+      : 'File exceeds 7 MiB (~1.5M tokens). Please pick a file ≤ 7 MiB.');
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const content = String(reader.result || '');
+    const ta = document.getElementById('prompt-input');
+    ta.value = `Dưới đây là nội dung file "${f.name}" (${(f.size / 1024).toFixed(1)} KB):\n\n${content}\n\nHãy tóm tắt ngắn gọn nội dung chính và các chi tiết quan trọng nhất bằng tiếng Việt.`;
+    autoGrowTextarea(ta);
+    switchView('chat');
+    showToast(`Loaded "${f.name}" (~${Math.round(content.length / 4).toLocaleString()} tok)`);
+  };
+  reader.readAsText(f);
+}
+
+function loadPromptFile(ev) {
+  const f = ev.target.files && ev.target.files[0];
+  handleDroppedOrPickedFile(f);
+  ev.target.value = '';
+}
+
+function setupDragDrop() {
+  const dock = document.getElementById('composer-dock');
+  ['dragenter', 'dragover'].forEach(evName => {
+    dock.addEventListener(evName, (e) => {
+      e.preventDefault();
+      dock.classList.add('drag-over');
+    });
+  });
+  ['dragleave', 'drop'].forEach(evName => {
+    dock.addEventListener(evName, (e) => {
+      e.preventDefault();
+      dock.classList.remove('drag-over');
+    });
+  });
+  dock.addEventListener('drop', (e) => {
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (!files || files.length === 0) return;
+    const imgs = Array.from(files).filter(isImageFile);
+    if (imgs.length > 0) {
+      addImageFiles(imgs);
+    } else {
+      handleDroppedOrPickedFile(files[0]);
+    }
+  });
+  document.addEventListener('paste', (e) => {
+    if (curView !== 'chat') return;
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    const pastedImgs = [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) pastedImgs.push(f);
+      }
+    }
+    if (pastedImgs.length > 0) {
+      e.preventDefault();
+      addImageFiles(pastedImgs);
+      showToast(curLang === 'vi' ? `Đã dán ${pastedImgs.length} ảnh từ Clipboard` : `Pasted ${pastedImgs.length} image(s)`);
+    }
+  });
+}
+
+/* Create Turn UI in Chat Feed */
+function createChatTurnUI(userPrompt, reasoningEffort, isNiah, attachedImgs = []) {
+  const empty = document.getElementById('chat-empty-state');
+  if (empty) empty.classList.add('d-none');
+
+  const feed = document.getElementById('chat-messages');
+  const tid = 'turn-' + Date.now() + '-' + Math.floor(Math.random() * 1000);
+
+  const userDiv = document.createElement('div');
+  userDiv.className = 'msg-user-bubble rounded-4 px-3 py-2 bg-primary-subtle border border-primary-subtle text-body small';
+  if (attachedImgs.length > 0) {
+    const grid = document.createElement('div');
+    grid.className = 'user-img-grid';
+    attachedImgs.forEach(img => {
+      const imEl = document.createElement('img');
+      imEl.src = img.dataUrl;
+      imEl.alt = img.name || 'image';
+      grid.appendChild(imEl);
+    });
+    userDiv.appendChild(grid);
+  }
+  const txtNode = document.createElement('div');
+  txtNode.textContent = userPrompt;
+  userDiv.appendChild(txtNode);
+  feed.appendChild(userDiv);
+
+  const card = document.createElement('div');
+  card.className = 'card msg-assistant-card shadow-sm';
+  const rUpper = reasoningEffort.toUpperCase();
+  const rBadgeCls = reasoningEffort === 'off' ? 'text-bg-secondary' : 'text-bg-primary';
+  card.innerHTML = `
+    <div class="card-header py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2 bg-transparent">
+      <div class="d-flex align-items-center gap-2">
+        <span class="fw-semibold small"><i class="bi bi-gpu-card text-info me-1"></i>Qwen4-35B-A3B</span>
+        <span class="badge ${rBadgeCls} mono" style="font-size:0.68rem">${escapeHtml(rUpper)}</span>
+        <span class="badge text-bg-warning mono d-none" style="font-size:0.68rem" id="${tid}-topk-badge"></span>
+        <span class="spinner-border spinner-border-sm text-info" id="${tid}-spin"></span>
+      </div>
+      <div class="d-flex align-items-center gap-1">
+        <span class="mono text-body-secondary me-1 d-none d-sm-inline" style="font-size:0.72rem" id="${tid}-meta">Prefilling...</span>
+        <button class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size:0.72rem" id="${tid}-raw-btn">Raw</button>
+        <button class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size:0.72rem" id="${tid}-copy-btn"><i class="bi bi-clipboard"></i></button>
+      </div>
+    </div>
+    <div class="card-body py-2 px-3">
+      <div class="alert d-none mono small py-2 mb-2" id="${tid}-verdict"></div>
+      <details class="vision-panel d-none" id="${tid}-vision">
+        <summary>
+          <span class="fw-semibold text-info mono" id="${tid}-vision-title"><i class="bi bi-eye me-1"></i>Vision</span>
+          <span class="mono text-body-secondary" style="font-size:0.7rem" id="${tid}-vision-meta"></span>
+        </summary>
+        <pre class="vision-ocr-pre mono d-none" id="${tid}-vision-ocr"></pre>
+      </details>
+      <details class="think-panel d-none" id="${tid}-think" open>
+        <summary>
+          <span><i class="think-dot"></i><span id="${tid}-think-title">Thinking...</span></span>
+          <span class="mono text-body-secondary" style="font-size:0.72rem" id="${tid}-think-meta"></span>
+        </summary>
+        <div class="think-body mono" id="${tid}-think-body"></div>
+      </details>
+      <div class="md-body" id="${tid}-ans"><span class="text-body-secondary small">${attachedImgs.length > 0 ? 'Đang chạy Vision (ANE OCR / Layer-Stream ViT)...' : 'Đang chạy Prefill trên Metal GPU...'}</span></div>
+    </div>
+    <div class="card-footer py-1 px-3 bg-body-tertiary mono text-body-secondary d-none" style="font-size:0.72rem" id="${tid}-foot"></div>
+  `;
+  feed.appendChild(card);
+
+  const turn = {
+    id: tid,
+    isNiah,
+    reasoningEffort,
+    raw: '',
+    showRaw: false,
+    thinkStartMs: 0,
+    thinkEndMs: 0,
+    thinkFinished: false,
+    expectedNiahKey: '',
+    niahNeedlePos: 0,
+    elSpin: document.getElementById(tid + '-spin'),
+    elTopKBadge: document.getElementById(tid + '-topk-badge'),
+    elMeta: document.getElementById(tid + '-meta'),
+    elVerdict: document.getElementById(tid + '-verdict'),
+    elVision: document.getElementById(tid + '-vision'),
+    elVisionTitle: document.getElementById(tid + '-vision-title'),
+    elVisionMeta: document.getElementById(tid + '-vision-meta'),
+    elVisionOcr: document.getElementById(tid + '-vision-ocr'),
+    elThink: document.getElementById(tid + '-think'),
+    elThinkTitle: document.getElementById(tid + '-think-title'),
+    elThinkMeta: document.getElementById(tid + '-think-meta'),
+    elThinkBody: document.getElementById(tid + '-think-body'),
+    elAns: document.getElementById(tid + '-ans'),
+    elFoot: document.getElementById(tid + '-foot')
+  };
+
+  document.getElementById(tid + '-raw-btn').addEventListener('click', (ev) => {
+    turn.showRaw = !turn.showRaw;
+    ev.currentTarget.textContent = turn.showRaw ? 'MD' : 'Raw';
+    ev.currentTarget.classList.toggle('btn-info', turn.showRaw);
+    ev.currentTarget.classList.toggle('btn-outline-secondary', !turn.showRaw);
+    renderTurn(turn, !isGenerating || activeTurn !== turn);
+  });
+  document.getElementById(tid + '-copy-btn').addEventListener('click', () => {
+    const parsed = parseThinkAndAnswer(turn.raw, turn.reasoningEffort);
+    copyText(turn.showRaw ? turn.raw : (parsed.answer || turn.raw));
+  });
+
+  const scroller = document.getElementById('chat-feed');
+  scroller.scrollTop = scroller.scrollHeight;
+  return turn;
+}
+
+function renderTurn(turn, forceFinal) {
+  renderQueued = false;
+  if (!turn) return;
+  const scroller = document.getElementById('chat-feed');
+  const nearBottom = (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) < 96;
+  const parsed = parseThinkAndAnswer(turn.raw, turn.reasoningEffort);
+
+  if (parsed.hasThink) {
+    turn.elThink.classList.remove('d-none');
+    if (parsed.inThink && !forceFinal) {
+      turn.elThink.classList.add('thinking');
+      const sec = turn.thinkStartMs ? ((performance.now() - turn.thinkStartMs) / 1000).toFixed(1) : '0.0';
+      turn.elThinkTitle.textContent = curLang === 'vi'
+        ? `Đang suy luận (${turn.reasoningEffort.toUpperCase()})...`
+        : `Thinking (${turn.reasoningEffort.toUpperCase()})...`;
+      turn.elThinkMeta.textContent = `${sec}s`;
+    } else {
+      turn.elThink.classList.remove('thinking');
+      if (!turn.thinkFinished) {
+        turn.thinkFinished = true;
+        turn.thinkEndMs = performance.now();
+      }
+      const sec = turn.thinkStartMs ? ((Math.max(turn.thinkEndMs, turn.thinkStartMs) - turn.thinkStartMs) / 1000).toFixed(2) : '0.00';
+      turn.elThinkTitle.textContent = parsed.inThink
+        ? `Thinking (${turn.reasoningEffort.toUpperCase()} • stopped)`
+        : (curLang === 'vi'
+          ? `Đã suy luận xong (${turn.reasoningEffort.toUpperCase()} • ${sec}s)`
+          : `Thought for ${sec}s (${turn.reasoningEffort.toUpperCase()})`);
+      turn.elThinkMeta.textContent = `${parsed.thinking.length} chars`;
+    }
+    turn.elThinkBody.textContent = parsed.thinking || (parsed.inThink ? '...' : '(empty)');
+    if (parsed.inThink) turn.elThinkBody.scrollTop = turn.elThinkBody.scrollHeight;
+  } else {
+    turn.elThink.classList.add('d-none');
+  }
+
+  if (turn.showRaw) {
+    turn.elAns.classList.add('raw-mode');
+    turn.elAns.textContent = turn.raw;
+  } else {
+    turn.elAns.classList.remove('raw-mode');
+    if (parsed.answer) {
+      turn.elAns.innerHTML = renderMarkdown(parsed.answer);
+    } else if (parsed.inThink && !forceFinal) {
+      turn.elAns.innerHTML = '<span class="text-body-secondary small">Đang chờ kết thúc &lt;/think&gt;...</span>';
+    } else if (!parsed.hasThink && !turn.raw) {
+      turn.elAns.innerHTML = '<span class="text-body-secondary small">Đang chờ token đầu tiên...</span>';
+    } else {
+      turn.elAns.innerHTML = '';
+    }
+  }
+
+  if (turn.isNiah) {
+    const labOut = document.getElementById('niah-lab-output');
+    labOut.innerHTML = parsed.answer ? renderMarkdown(parsed.answer) : escapeHtml(turn.raw || '...');
+    labOut.scrollTop = labOut.scrollHeight;
+  }
+
+  if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
+}
+
+function scheduleTurnRender(forceFinal = false) {
+  if (!activeTurn) return;
+  if (forceFinal) {
+    renderTurn(activeTurn, true);
+    return;
+  }
+  if (!renderQueued) {
+    renderQueued = true;
+    requestAnimationFrame(() => renderTurn(activeTurn, false));
+  }
+}
+
+/* Charts (HiDPI Retina + ResizeObserver) */
+function drawDualChart(canvasId, s1, s2, color1, color2, unit, baselineVal, compact) {
+  const c = document.getElementById(canvasId);
+  if (!c || c.clientWidth < 40) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssW = Math.floor(c.clientWidth);
+  const cssH = Math.floor(c.clientHeight || (compact ? 74 : 155));
+  if (c.width !== cssW * dpr || c.height !== cssH * dpr) {
+    c.width = cssW * dpr;
+    c.height = cssH * dpr;
+  }
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  if (s1.length === 0) return;
+  const all = s1.concat(s2 || []).concat(baselineVal ? [baselineVal] : []);
+  let minV = Math.min(...all);
+  let maxV = Math.max(...all);
+  if (maxV - minV < 0.05) { maxV += 0.05; minV = Math.max(0, minV - 0.05); }
+  else {
+    const pad = (maxV - minV) * 0.15;
+    maxV += pad;
+    minV = Math.max(0, minV - pad);
+  }
+
+  const gridCol = curTheme === 'dark' ? 'rgba(148,163,184,0.14)' : 'rgba(15,23,42,0.1)';
+  ctx.strokeStyle = gridCol;
+  ctx.lineWidth = 1;
+  const lines = compact ? 2 : 3;
+  for (let g = 1; g <= lines; g++) {
+    const y = (cssH * g) / (lines + 1);
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(cssW, y); ctx.stroke();
+  }
+
+  const mapX = (i, n) => n <= 1 ? 8 : 6 + (i / (n - 1)) * (cssW - 12);
+  const mapY = (v) => cssH - 8 - ((v - minV) / (maxV - minV)) * (cssH - 16);
+
+  if (baselineVal) {
+    const by = mapY(baselineVal);
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = 'rgba(139,92,246,0.5)';
+    ctx.beginPath(); ctx.moveTo(0, by); ctx.lineTo(cssW, by); ctx.stroke();
+    ctx.restore();
+  }
+
+  function plot(arr, col, fill) {
+    if (!arr || arr.length === 0) return;
+    ctx.beginPath();
+    arr.forEach((v, i) => {
+      const x = mapX(i, arr.length), y = mapY(v);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = col;
+    ctx.lineWidth = compact ? 1.8 : 2;
+    ctx.stroke();
+    if (fill && arr.length > 1) {
+      ctx.lineTo(mapX(arr.length - 1, arr.length), cssH - 2);
+      ctx.lineTo(mapX(0, arr.length), cssH - 2);
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+    }
+  }
+
+  if (s2 && s2.length) plot(s2, color2, null);
+  plot(s1, color1, 'rgba(13, 202, 240, 0.12)');
+
+  if (!compact) {
+    ctx.fillStyle = curTheme === 'dark' ? '#94a3b8' : '#475569';
+    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillText(maxV.toFixed(unit === 'GiB' ? 3 : 1) + ' ' + unit, 8, 14);
+    ctx.fillText(minV.toFixed(unit === 'GiB' ? 3 : 1) + ' ' + unit, 8, cssH - 5);
+  }
+}
+
+function redrawAllCharts() {
+  drawDualChart('canvas-spark-tps', tpsSeries, overallSeries, '#0dcaf0', '#198754', 'tok/s', 0, true);
+  drawDualChart('canvas-tps', tpsSeries, overallSeries, '#0dcaf0', '#198754', 'tok/s', 0, false);
+  drawDualChart('canvas-ram', physRamSeries, rssRamSeries, '#8b5cf6', '#0d6efd', 'GiB', askRamBaseline, false);
+}
+
+function updateXray(d) {
+  const tot = Math.max(0.01, d.x_trunk + d.x_mtp + d.x_nvme + d.x_ple + d.x_lm + d.x_commit);
+  const pct = (v, minP = 0) => Math.max(minP, (v / tot) * 100).toFixed(1) + '%';
+
+  document.getElementById('xray-total-lbl').textContent = `Total: ${tot.toFixed(2)} ms/pass`;
+  document.getElementById('ins-xray-tot').textContent = `${tot.toFixed(2)} ms`;
+
+  [['xb-trunk','ix-trunk',d.x_trunk,0],['xb-mtp','ix-mtp',d.x_mtp,0],['xb-nvme','ix-nvme',d.x_nvme,0],
+   ['xb-ple','ix-ple',d.x_ple,0],['xb-lm','ix-lm',d.x_lm,0],['xb-cm','ix-cm',d.x_commit,0.8]].forEach(([a,b,v,mp]) => {
+    const w = pct(v, mp);
+    const ea = document.getElementById(a), eb = document.getElementById(b);
+    if (ea) ea.style.width = w;
+    if (eb) eb.style.width = w;
+  });
+
+  document.getElementById('xl-trunk').textContent = d.x_trunk.toFixed(2) + ' ms';
+  document.getElementById('xl-mtp').textContent = d.x_mtp.toFixed(2) + ' ms';
+  document.getElementById('xl-nvme').textContent = d.x_nvme.toFixed(2) + ' ms';
+  document.getElementById('xl-ple').textContent = d.x_ple.toFixed(2) + ' ms';
+  document.getElementById('xl-lm').textContent = d.x_lm.toFixed(2) + ' ms';
+  document.getElementById('xl-cm').textContent = d.x_commit.toFixed(3) + ' ms';
+
+  document.getElementById('ixl-trunk').textContent = d.x_trunk.toFixed(1);
+  document.getElementById('ixl-mtp').textContent = d.x_mtp.toFixed(1);
+  document.getElementById('ixl-nvme').textContent = d.x_nvme.toFixed(1);
+  document.getElementById('ixl-ple').textContent = d.x_ple.toFixed(1);
+}
+
+/* Status Polling */
+let didSyncDefaultTopK = false;
+
+async function pollStatus() {
+  if (isGenerating) return;
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 2500);
+    const r = await fetch('/api/status', { signal: ctrl.signal });
+    clearTimeout(t);
+    const d = await r.json();
+    if (!d.ok) return;
+
+    document.getElementById('live-dot').className = 'live-dot';
+    if (d.model_id) {
+      serverModelId = d.model_id;
+      document.getElementById('oai-model-id').value = d.model_id;
+      refreshOpenAiSnippets();
+    }
+    if (typeof d.mmproj_present === 'boolean') {
+      mmprojPresent = d.mmproj_present;
+      const vb = document.getElementById('vision-mmproj-badge');
+      if (vb) {
+        vb.textContent = mmprojPresent ? 'ANE+ViT' : 'ANE OCR';
+        vb.className = mmprojPresent ? 'badge text-bg-info mono' : 'badge text-bg-warning mono';
+      }
+    }
+    if (!didSyncDefaultTopK && typeof d.default_top_k === 'number' && d.default_top_k >= 1) {
+      didSyncDefaultTopK = true;
+      const sel = document.getElementById('opt-topk');
+      if (sel) {
+        const valStr = d.default_auto_downshift ? 'auto' : String(d.default_top_k);
+        if (Array.from(sel.options).some(o => o.value === valStr)) {
+          sel.value = valStr;
+          updateHudMode();
+        }
+      }
+    }
+    if (d.device) {
+      const df = d.drafter || 'BLK.40 MTP-Q2';
+      const ragTag = d.rag_mode && d.rag_mode !== 'off' ? ` • RAG:${d.rag_mode.toUpperCase()}` : '';
+      document.getElementById('gpu-sub').textContent = `${d.device} • Metal 3.1 • ${df}${ragTag} • OpenAI /v1`;
+      document.getElementById('m-drafter-tag').textContent = df;
+      document.getElementById('ins-drafter').textContent = df;
+    }
+
+    sysTotalGib = d.sys_total_gib || 18;
+    budgetGib = d.budget_gib || 0;
+    maxSeqCap = d.max_seq || 131072;
+    lastGdsfCap = d.gdsf_cap || 0;
+    const hotCap = d.kv_hot_cap || 8192;
+
+    document.getElementById('hdr-phys').textContent = d.phys_gib.toFixed(2) + 'G';
+    document.getElementById('hdr-metal').textContent = d.metal_gib.toFixed(2) + 'G';
+    document.getElementById('hdr-budget').textContent = budgetGib.toFixed(1) + 'G';
+    const swapEl = document.getElementById('hdr-swap');
+    const insSwap = document.getElementById('ins-swap');
+    if (typeof d.swap_gib === 'number') {
+      const wdLbl = d.swap_level === 'critical' ? ' CRIT' : (d.swap_level === 'warn' ? ' WARN' : '');
+      swapEl.textContent = d.swap_gib.toFixed(2) + 'G' + wdLbl;
+      insSwap.textContent = d.swap_gib.toFixed(2) + ' GiB';
+      const swCls = d.swap_level === 'critical' || d.swap_gib > 6 ? 'text-danger' : (d.swap_level === 'warn' || d.swap_gib > 2 ? 'text-warning' : 'text-success');
+      swapEl.className = swCls;
+      insSwap.className = swCls;
+    }
+    const insWd = document.getElementById('ins-swap-wd');
+    if (insWd && d.swap_level) {
+      const lvl = String(d.swap_level).toUpperCase();
+      const extra = [];
+      if (d.swap_prefetch_throttled) extra.push('PF-THROT');
+      if ((d.swap_trim_events || 0) > 0) extra.push(`trim ${d.swap_trim_events}x (${(d.swap_reclaimed_mib || 0).toFixed(0)}M)`);
+      insWd.textContent = extra.length ? `${lvl} · ${extra.join(' · ')}` : lvl;
+      insWd.className = d.swap_level === 'critical' ? 'text-danger' : (d.swap_level === 'warn' ? 'text-warning' : 'text-success');
+    }
+    const insPfx = document.getElementById('ins-pfx-cache');
+    if (insPfx && typeof d.prefix_cache_max_slots === 'number') {
+      const saved = d.prefix_cache_saved_tokens || 0;
+      const diskM = (d.prefix_cache_disk_mib || 0).toFixed(0);
+      insPfx.textContent = `${d.prefix_cache_entries || 0}/${d.prefix_cache_max_slots} (${diskM}M) · ${d.prefix_cache_hits || 0} hit (${saved.toLocaleString()}t)`;
+    }
+
+    document.getElementById('hud-ram').textContent = `${d.phys_gib.toFixed(2)} / ${budgetGib.toFixed(1)}G`;
+    document.getElementById('hud-ctx').textContent = `${d.ctx_tokens.toLocaleString()} / ${Math.round(maxSeqCap / 1024)}K`;
+    const qChip = document.getElementById('hud-queue-chip');
+    const qEl = document.getElementById('hud-queue');
+    if (qChip && qEl && typeof d.queue_depth === 'number') {
+      const busyCnt = (d.busy ? 1 : 0) + d.queue_depth;
+      if (busyCnt > 0) {
+        qChip.classList.remove('d-none');
+        qEl.textContent = d.queue_depth > 0 ? `${d.queue_depth}/${d.max_queue || 16}` : 'ACTIVE';
+      } else {
+        qChip.classList.add('d-none');
+      }
+    }
+
+    document.getElementById('ins-phys').textContent = d.phys_gib.toFixed(3) + ' GiB';
+    document.getElementById('ins-metal').textContent = d.metal_gib.toFixed(2) + ' GiB';
+    document.getElementById('ins-rss-peak').textContent = `${d.rss_gib.toFixed(2)}G / ${d.phys_gib.toFixed(2)}G`;
+    document.getElementById('ins-avail').textContent = `${d.sys_avail_gib.toFixed(2)} / ${sysTotalGib.toFixed(0)} GiB`;
+    document.getElementById('ins-budget-badge').textContent = `Budget ${budgetGib.toFixed(1)}G`;
+    const pctRam = budgetGib > 0 ? Math.min(100, (d.phys_gib / budgetGib) * 100) : 0;
+    document.getElementById('ins-ram-bar').style.width = pctRam.toFixed(1) + '%';
+    const splitTxt = `Core ${d.core_gib.toFixed(2)} · Exp ${d.exp_gib.toFixed(2)} · Ctx ${d.ctx_gib.toFixed(2)} GiB`;
+    document.getElementById('ins-arena-split').textContent = splitTxt;
+    document.getElementById('m-arena-split').textContent = splitTxt;
+
+    document.getElementById('m-metal-ram').innerHTML = d.arenas_gib.toFixed(2) + ' <span class="fs-6 fw-normal">GiB</span>';
+    document.getElementById('m-res-mode').textContent = d.all_resident ? `ALL-RES` : `PIN ${d.pinned_layers || 0}L`;
+    document.getElementById('m-ctx-len').textContent = `${d.ctx_tokens.toLocaleString()} / ${maxSeqCap.toLocaleString()}`;
+    document.getElementById('niah-hot-lbl').textContent = `Hot ${hotCap.toLocaleString()} → 128K`;
+    const gdsfTxt = d.all_resident ? 'ALL (40L)' : `${d.gdsf_pop}/${d.gdsf_cap}`;
+    document.getElementById('m-gdsf').textContent = gdsfTxt;
+    document.getElementById('ins-gdsf').textContent = gdsfTxt;
+    document.getElementById('ins-kv-cap').textContent = `${hotCap.toLocaleString()} tok`;
+    document.getElementById('ins-kv-backend').textContent = d.kv_zero_write !== false ? 'RAM-Comp (0B SSD)' : (d.kv_backend || 'KV-SSD');
+
+    if (queryHistory.length === 0) {
+      document.getElementById('hdr-rss').textContent = d.rss_gib.toFixed(2) + 'G';
+      document.getElementById('m-ask-ram').innerHTML = d.phys_gib.toFixed(3) + ' <span class="fs-6 fw-normal">GiB</span>';
+      document.getElementById('m-cur-ram').textContent = d.phys_gib.toFixed(3) + ' GiB';
+      document.getElementById('m-peak-ram').textContent = d.phys_gib.toFixed(3) + ' GiB';
+    }
+  } catch (_) {
+    document.getElementById('live-dot').className = 'live-dot offline';
+  }
+}
+
+async function resetContext(clearChatUI) {
+  if (isGenerating) return;
+  try {
+    await fetch('/api/reset', { method: 'POST' });
+    hasChatTurn = false;
+    if (clearChatUI) {
+      const feed = document.getElementById('chat-messages');
+      const empty = document.getElementById('chat-empty-state');
+      Array.from(feed.children).forEach(ch => {
+        if (ch !== empty) ch.remove();
+      });
+      if (empty) empty.classList.remove('d-none');
+    }
+    showToast(curLang === 'vi'
+      ? `Đã xoá KV Context về 0 (giữ nguyên ${lastGdsfCap || ''} khe Expert nóng).`
+      : `KV Context cleared to 0 (keeping ${lastGdsfCap || ''} warm Expert slots).`);
+    await pollStatus();
+  } catch (_) {}
+}
+
+/* History Table & Export */
+function appendHistoryRow(promptText, d) {
+  queryHistory.unshift({
+    idx: queryHistory.length + 1,
+    time: new Date().toLocaleTimeString('vi-VN'),
+    prompt: promptText,
+    ...d
+  });
+  renderHistoryTable();
+}
+
+function renderHistoryTable() {
+  document.getElementById('hist-count').textContent = `${queryHistory.length} runs`;
+  const tbody = document.getElementById('hist-body');
+  if (queryHistory.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="14" class="text-center text-body-secondary py-4">${escapeHtml(I18N[curLang].hist_empty)}</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = queryHistory.map(r => {
+    const sign = r.delta_ram_mib >= 0 ? '+' : '';
+    const shortP = r.prompt.length > 36 ? r.prompt.slice(0, 36) + '…' : r.prompt;
+    const mode = (r.reasoning_effort || 'off').toUpperCase();
+    const badge = mode === 'OFF'
+      ? '<span class="badge text-bg-secondary">OFF</span>'
+      : `<span class="badge text-bg-primary">${escapeHtml(mode)}</span>`;
+    const pfTps = typeof r.prefill_tps === 'number' ? `${r.prefill_tps.toFixed(1)} t/s` : '';
+    return `<tr>
+      <td>#${r.idx}</td>
+      <td>${r.time}</td>
+      <td>${badge}</td>
+      <td title="${escapeHtml(r.prompt)}">${escapeHtml(shortP)}</td>
+      <td><b>${r.tokens}</b></td>
+      <td class="text-info">${pfTps} <span class="text-body-secondary">(${r.ttft_ms.toFixed(0)}ms)</span></td>
+      <td class="text-success"><b>${(r.gen_ms / 1000).toFixed(2)}s</b></td>
+      <td class="text-info"><b>${r.overall_tps.toFixed(1)}</b> (${r.warm_tps.toFixed(1)})</td>
+      <td>${r.peak_tps.toFixed(1)}</td>
+      <td class="text-primary"><b>${r.ask_phys_gib.toFixed(3)}G</b></td>
+      <td>${r.peak_phys_gib.toFixed(3)}G</td>
+      <td>${sign}${r.delta_ram_mib.toFixed(1)}M</td>
+      <td><span class="badge text-bg-success">${r.hit_rate.toFixed(1)}%</span></td>
+      <td>${r.nvme_per_tok.toFixed(2)}M/t</td>
+    </tr>`;
+  }).join('');
+}
+
+function clearHistory() {
+  queryHistory = [];
+  renderHistoryTable();
+}
+
+function exportHistoryCsv() {
+  if (!queryHistory.length) return;
+  const cols = ['idx','time','reasoning_effort','prompt_tokens','tokens','ttft_ms','prefill_tps','gen_ms','overall_tps','warm_tps','peak_tps','ask_phys_gib','peak_phys_gib','delta_ram_mib','hit_rate','nvme_per_tok'];
+  const rows = [cols.join(',')].concat(queryHistory.map(r => cols.map(c => JSON.stringify(r[c] ?? '')).join(',')));
+  const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `qwen4-telemetry-${Date.now()}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+/* Main Stream Query Execution (/api/stream) */
+function runNiahTest() {
+  if (isGenerating) return;
+  const nTok = parseInt(document.getElementById('niah-len').value || '130048', 10);
+  const depth = parseInt(document.getElementById('niah-depth').value || '50', 10);
+  const key = (document.getElementById('niah-key').value || 'QWEN4-128K-M3PRO-9942').trim();
+  runQuery({ niah_tokens: nTok, niah_depth_pct: depth, niah_key: key });
+}
+
+function stopQuery() {
+  if (activeAbortCtrl) {
+    activeAbortCtrl.abort();
+    activeAbortCtrl = null;
+  }
+}
+
+function stopPrefillTicker() {
+  if (prefillTickId) {
+    clearInterval(prefillTickId);
+    prefillTickId = null;
+  }
+}
+
+async function runQuery(niahCfg = null) {
+  if (isGenerating) return;
+  const isNiah = !!(niahCfg && niahCfg.niah_tokens > 0);
+  const ta = document.getElementById('prompt-input');
+  const attachedImgs = isNiah ? [] : pendingImages.slice();
+  const rawPrompt = isNiah
+    ? `[NIAH ${Math.round(niahCfg.niah_tokens / 1024)}K @ ${niahCfg.niah_depth_pct}%] Key: ${niahCfg.niah_key}`
+    : ta.value.trim();
+  if (!rawPrompt && attachedImgs.length === 0) return;
+  const prompt = rawPrompt || (curLang === 'vi'
+    ? 'Mô tả và phân tích chi tiết nội dung trong ảnh bằng tiếng Việt.'
+    : 'Describe and analyze the image content in detail.');
+
+  if (!isNiah) {
+    ta.value = '';
+    autoGrowTextarea(ta);
+    clearPendingImages();
+  }
+
+  isGenerating = true;
+  activeAbortCtrl = new AbortController();
+  document.getElementById('live-dot').className = 'live-dot busy';
+  document.getElementById('btn-run').classList.add('d-none');
+  document.getElementById('btn-stop').classList.remove('d-none');
+  document.getElementById('btn-niah').disabled = true;
+  document.getElementById('btn-niah-stop').classList.remove('d-none');
+
+  const statusTag = document.getElementById('status-tag');
+  statusTag.className = 'badge text-bg-warning mono';
+  statusTag.textContent = isNiah
+    ? `PREFILL ${Math.round(niahCfg.niah_tokens / 1024)}K...`
+    : (attachedImgs.length > 0 ? 'VISION...' : 'PREFILL...');
+
+  const reasoningEffort = document.getElementById('opt-reasoning').value || 'low';
+  const prefillMode = document.getElementById('opt-prefill-mode').value || 'normal';
+  const visionMode = document.getElementById('opt-vision-mode').value || 'hybrid';
+  const topKRaw = document.getElementById('opt-topk').value || '6';
+  const autoDownshift = topKRaw === 'auto';
+  const topK = autoDownshift ? 8 : parseInt(topKRaw, 10);
+  const keepCtx = isNiah ? false : (document.getElementById('opt-keep-ctx').checked && hasChatTurn);
+  const isFullTok = document.getElementById('opt-full-tok').checked;
+  const maxTokVal = isNiah
+    ? (reasoningEffort === 'off' ? 64 : 256)
+    : (isFullTok ? 0 : parseInt(document.getElementById('opt-max-tok').value || '1024', 10));
+
+  activeTurn = createChatTurnUI(prompt, reasoningEffort, isNiah, attachedImgs);
+  activeTurn.expectedNiahKey = isNiah ? niahCfg.niah_key : '';
+
+  const pfBox = document.getElementById('pf-bar-box');
+  pfBox.classList.remove('d-none');
+  document.getElementById('pf-fill').style.width = '4%';
+  document.getElementById('pf-bar-lbl').textContent = isNiah
+    ? `Khởi tạo ${niahCfg.niah_tokens.toLocaleString()} tok NIAH @ ${niahCfg.niah_depth_pct}%...`
+    : (attachedImgs.length > 0
+      ? `Đang chạy Vision [${visionMode.toUpperCase()}] trên ${attachedImgs.length} ảnh...`
+      : 'Đang gửi prompt & Prefill trên Metal GPU...');
+
+  if (isNiah) {
+    document.getElementById('niah-status-badge').className = 'badge text-bg-warning mono';
+    document.getElementById('niah-status-badge').textContent = 'PREFILLING';
+    document.getElementById('niah-prog-bar').style.width = '2%';
+    document.getElementById('niah-prog-bar').classList.add('progress-bar-animated');
+    document.getElementById('niah-prog-lbl').textContent = `Prefilling ${niahCfg.niah_tokens.toLocaleString()} tokens...`;
+    document.getElementById('niah-lab-verdict').className = 'alert d-none mono small mb-2';
+    document.getElementById('niah-lab-output').innerHTML = '<span class="text-body-secondary small">Đang chạy Prefill...</span>';
+  }
+
+  prefillStartPerf = performance.now();
+  stopPrefillTicker();
+  prefillTickId = setInterval(() => {
+    const el = (performance.now() - prefillStartPerf) / 1000;
+    document.getElementById('pf-bar-eta').textContent = `${fmtDuration(el)}`;
+    document.getElementById('hud-prefill').textContent = `${el.toFixed(1)}s...`;
+  }, 200);
+
+  tpsSeries = [];
+  overallSeries = [];
+  physRamSeries = [];
+  rssRamSeries = [];
+
+  const payload = {
+    reasoning_effort: reasoningEffort,
+    prefill_mode: prefillMode,
+    vision_mode: visionMode,
+    images: attachedImgs.map(x => x.dataUrl),
+    niah_tokens: isNiah ? niahCfg.niah_tokens : 0,
+    niah_depth_pct: isNiah ? niahCfg.niah_depth_pct : 50,
+    niah_key: isNiah ? niahCfg.niah_key : '',
+    max_tokens: maxTokVal,
+    speculative: document.getElementById('opt-spec').checked,
+    top_k: topK,
+    auto_downshift: autoDownshift,
+    keep_context: keepCtx,
+    rep_penalty: parseFloat(document.getElementById('opt-rep').value || '1.08'),
+    temperature: parseFloat(document.getElementById('opt-temp').value || '0.0'),
+    prompt: isNiah ? '' : prompt
+  };
+
+  try {
+    const resp = await fetch('/api/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: activeAbortCtrl.signal
+    });
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buf = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        let curEvent = 'message';
+        let dataLine = '';
+        for (const ln of block.split('\n')) {
+          if (ln.startsWith('event:')) curEvent = ln.slice(6).trim();
+          else if (ln.startsWith('data:')) dataLine += ln.slice(5).trim();
+        }
+        if (!dataLine) continue;
+        const d = JSON.parse(dataLine);
+
+        if (curEvent === 'error') {
+          activeTurn.elAns.innerHTML = `<div class="alert alert-danger small mb-0">${escapeHtml(d.message || 'Server error')}</div>`;
+          statusTag.className = 'badge text-bg-danger mono';
+          statusTag.textContent = curLang === 'vi' ? 'LỖI' : 'ERROR';
+        } else if (curEvent === 'queued') {
+          statusTag.className = 'badge text-bg-secondary mono';
+          statusTag.textContent = curLang === 'vi' ? `HÀNG ĐỢI #${d.position}` : `QUEUED #${d.position}`;
+          document.getElementById('pf-bar-lbl').textContent = curLang === 'vi'
+            ? `Đang chờ lượt trong hàng đợi (vị trí #${d.position} / ${d.queue_depth})...`
+            : `Waiting in inference queue (position #${d.position} / ${d.queue_depth})...`;
+          activeTurn.elMeta.textContent = `Queued #${d.position}`;
+        } else if (curEvent === 'vision_start') {
+          statusTag.className = 'badge text-bg-info mono';
+          statusTag.textContent = `VISION ${(d.mode || 'hybrid').toUpperCase()}...`;
+          activeTurn.elMeta.textContent = `Vision ${(d.mode || 'hybrid').toUpperCase()} (${d.num_images} img)...`;
+        } else if (curEvent === 'vision_done') {
+          const mUp = (d.mode || 'hybrid').toUpperCase();
+          const loaderLbl = d.mode === 'ocr' ? 'ANE 0B VRAM' : (d.streaming ? 'Layer-Stream' : 'Full-Load');
+          activeTurn.elVision.classList.remove('d-none');
+          activeTurn.elVisionTitle.innerHTML = `<i class="bi bi-eye me-1"></i>Vision ${escapeHtml(mUp)} (${loaderLbl}) · ${d.total_ms.toFixed(0)} ms`;
+          const parts = [];
+          if (d.vis_tokens > 0) parts.push(`${d.vis_tokens} vis tok (${d.vit_ms.toFixed(0)}ms)`);
+          if (d.ocr_lines > 0) parts.push(`ANE OCR ${d.ocr_lines} lines (${d.ocr_ms.toFixed(0)}ms)`);
+          parts.push(`Peak +${d.peak_metal_mib.toFixed(0)}M → Retained ${d.retained_metal_mib.toFixed(1)}M`);
+          activeTurn.elVisionMeta.textContent = parts.join(' · ');
+          if (d.ocr_preview && d.ocr_preview.trim()) {
+            activeTurn.elVisionOcr.classList.remove('d-none');
+            activeTurn.elVisionOcr.textContent = d.ocr_preview;
+          }
+          document.getElementById('pf-bar-lbl').textContent = `Vision xong (${d.total_ms.toFixed(0)}ms) → Prefill trên Metal GPU...`;
+        } else if (curEvent === 'query_start') {
+          askRamBaseline = d.ask_phys_gib;
+          sysTotalGib = d.sys_total_gib || sysTotalGib;
+          document.getElementById('m-ask-ram').innerHTML = d.ask_phys_gib.toFixed(3) + ' <span class="fs-6 fw-normal">GiB</span>';
+          document.getElementById('m-cur-ram').textContent = d.ask_phys_gib.toFixed(3) + ' GiB';
+          document.getElementById('m-peak-ram').textContent = d.ask_phys_gib.toFixed(3) + ' GiB';
+          document.getElementById('m-delta-ram').textContent = '0.0 MiB';
+          document.getElementById('ins-phys').textContent = d.ask_phys_gib.toFixed(3) + ' GiB';
+          document.getElementById('ins-delta').textContent = '0.0 MiB';
+          document.getElementById('hdr-phys').textContent = d.ask_phys_gib.toFixed(2) + 'G';
+          document.getElementById('hdr-rss').textContent = d.ask_rss_gib.toFixed(2) + 'G';
+          document.getElementById('hdr-metal').textContent = d.ask_metal_gib.toFixed(2) + 'G';
+          document.getElementById('pf-hot-cap').textContent = `${(d.kv_hot_cap || 8192).toLocaleString()} tok`;
+          if (d.niah_needle_pos) activeTurn.niahNeedlePos = d.niah_needle_pos;
+          const pmTag = d.prefill_mode === 'ultra' ? 'ULTRA' : (d.prefill_mode === 'turbo' ? 'ADAPTIVE' : 'EXACT');
+          document.getElementById('pf-bar-lbl').textContent = `Prefill [${pmTag}]: 0 / ${d.prompt_tokens.toLocaleString()} tok`;
+          activeTurn.elMeta.textContent = `Prompt ${d.prompt_tokens.toLocaleString()} tok · ${pmTag}`;
+          physRamSeries.push(d.ask_phys_gib);
+          rssRamSeries.push(d.ask_rss_gib);
+        } else if (curEvent === 'prefill_progress') {
+          stopPrefillTicker();
+          const wPct = Math.min(100, d.pct).toFixed(1) + '%';
+          document.getElementById('pf-fill').style.width = wPct;
+          const pmTag = d.prefill_mode === 'ultra' ? 'ULTRA' : (d.prefill_mode === 'turbo' ? 'ADAPTIVE' : 'EXACT');
+          const lbl = `Prefill [${pmTag}]: ${d.done_tokens.toLocaleString()} / ${d.total_tokens.toLocaleString()} (${d.pct.toFixed(1)}%) · ${d.prefill_tps.toFixed(1)} tok/s`;
+          const eta = `${fmtDuration(d.elapsed_s)} · ETA ${fmtDuration(d.eta_s)}`;
+          document.getElementById('pf-bar-lbl').textContent = lbl;
+          document.getElementById('pf-bar-eta').textContent = eta;
+          document.getElementById('pf-hot-cap').textContent = `${d.kv_hot_cap.toLocaleString()} tok`;
+          const coldTxt = `${(d.kv_cold_ram_mib || 0).toFixed(1)} MiB (${d.kv_evicted} pg)`;
+          document.getElementById('pf-evicted').textContent = coldTxt;
+          document.getElementById('pf-swapin').textContent = `${d.kv_swapped_in} pg`;
+          const lseTot = (d.kv_lse_skips || 0) + (d.kv_lse_triggers || 0);
+          const lseTxt = lseTot > 0 ? `${((d.kv_lse_skips * 100) / lseTot).toFixed(1)}%` : '0%';
+          document.getElementById('pf-lse').textContent = lseTxt;
+          const ssdTxt = (d.kv_zero_write !== false && d.kv_ssd_write_mib === 0)
+            ? '0B (READ-ONLY)'
+            : `${d.kv_ssd_write_mib.toFixed(1)}/${d.kv_ssd_read_mib.toFixed(1)}M`;
+          document.getElementById('pf-ssd-io').textContent = ssdTxt;
+
+          statusTag.textContent = `PREFILL ${d.pct.toFixed(0)}% (${d.prefill_tps.toFixed(0)} t/s)`;
+          document.getElementById('hud-prefill').textContent = `${d.prefill_tps.toFixed(0)} tok/s (${d.pct.toFixed(0)}%)`;
+          document.getElementById('m-ttft').textContent = `${d.prefill_tps.toFixed(1)} tok/s`;
+          document.getElementById('hud-ctx').textContent = `${d.done_tokens.toLocaleString()} / ${Math.round(maxSeqCap / 1024)}K`;
+          document.getElementById('hud-ram').textContent = `${d.phys_gib.toFixed(2)} / ${budgetGib.toFixed(1)}G`;
+          document.getElementById('ins-phys').textContent = d.phys_gib.toFixed(3) + ' GiB';
+          document.getElementById('ins-avail').textContent = `${d.sys_avail_gib.toFixed(2)} / ${sysTotalGib.toFixed(0)} GiB`;
+
+          if (isNiah) {
+            document.getElementById('niah-prog-bar').style.width = wPct;
+            document.getElementById('niah-prog-lbl').textContent = lbl;
+            document.getElementById('niah-prog-eta').textContent = eta;
+            document.getElementById('niah-cold').textContent = `${(d.kv_cold_ram_mib || 0).toFixed(1)} MiB`;
+            document.getElementById('niah-swapin').textContent = `${d.kv_swapped_in} pg`;
+            document.getElementById('niah-lse').textContent = lseTxt;
+            document.getElementById('niah-ssd').textContent = ssdTxt;
+          }
+
+          if (physRamSeries.length >= 400) { physRamSeries.shift(); rssRamSeries.shift(); }
+          physRamSeries.push(d.phys_gib);
+          rssRamSeries.push(d.rss_gib);
+          redrawAllCharts();
+        } else if (curEvent === 'prefill_done') {
+          stopPrefillTicker();
+          pfBox.classList.add('d-none');
+          activeTurn.thinkStartMs = performance.now();
+          statusTag.className = reasoningEffort !== 'off' ? 'badge text-bg-primary mono' : 'badge text-bg-info mono';
+          statusTag.textContent = reasoningEffort !== 'off' ? 'THINKING...' : 'DECODING...';
+          const pfSummary = `${d.prefill_tps.toFixed(1)} tok/s (${d.ttft_ms.toFixed(0)}ms)`;
+          document.getElementById('hud-prefill').textContent = pfSummary;
+          document.getElementById('ins-prefill').textContent = pfSummary;
+          document.getElementById('m-ttft').textContent = pfSummary;
+          document.getElementById('m-gdsf').textContent = `${d.gdsf_pop}/${d.gdsf_cap}`;
+          document.getElementById('ins-gdsf').textContent = `${d.gdsf_pop}/${d.gdsf_cap}`;
+          if (isNiah) {
+            document.getElementById('niah-prog-bar').style.width = '100%';
+            document.getElementById('niah-prog-bar').classList.remove('progress-bar-animated');
+            document.getElementById('niah-status-badge').className = 'badge text-bg-info mono';
+            document.getElementById('niah-status-badge').textContent = 'DECODING';
+          }
+          if (d.first_delta) activeTurn.raw += d.first_delta;
+          scheduleTurnRender(false);
+          physRamSeries.push(d.prefill_phys_gib);
+          rssRamSeries.push(d.prefill_rss_gib);
+          redrawAllCharts();
+        } else if (curEvent === 'step') {
+          if (d.delta) {
+            activeTurn.raw += d.delta;
+            scheduleTurnRender(false);
+          }
+          if (activeTurn.thinkFinished) {
+            statusTag.className = 'badge text-bg-info mono';
+            statusTag.textContent = 'DECODING...';
+          }
+
+          document.getElementById('hud-decode').textContent = `${d.overall_tps.toFixed(1)} tok/s`;
+          document.getElementById('hud-ram').textContent = `${d.phys_gib.toFixed(2)} / ${budgetGib.toFixed(1)}G`;
+          document.getElementById('hud-ctx').textContent = `${d.ctx_tokens.toLocaleString()} / ${Math.round(maxSeqCap / 1024)}K`;
+
+          document.getElementById('ins-tps').textContent = d.overall_tps.toFixed(2);
+          document.getElementById('ins-warm').textContent = d.warm_tps.toFixed(1);
+          document.getElementById('ins-peak').textContent = d.peak_tps.toFixed(1);
+          document.getElementById('ins-tpot').textContent = `${d.tpot_ms.toFixed(1)} ms/t`;
+          document.getElementById('ins-phys').textContent = d.phys_gib.toFixed(3) + ' GiB';
+          document.getElementById('ins-metal').textContent = d.metal_gib.toFixed(2) + ' GiB';
+          document.getElementById('ins-rss-peak').textContent = `${d.rss_gib.toFixed(2)}G / ${d.peak_phys_gib.toFixed(2)}G`;
+          const sgn = d.delta_ram_mib >= 0 ? '+' : '';
+          document.getElementById('ins-delta').textContent = `${sgn}${d.delta_ram_mib.toFixed(1)} MiB`;
+          document.getElementById('ins-hit').textContent = `${d.hit_rate.toFixed(1)}%`;
+          document.getElementById('ins-gdsf').textContent = `${d.gdsf_pop}/${d.gdsf_cap}`;
+          document.getElementById('ins-tok-pass').textContent = `${d.avg_tok_pass.toFixed(2)} (${d.acc_pct.toFixed(0)}%)`;
+          document.getElementById('ins-nvme').textContent = `${d.nvme_per_tok.toFixed(2)} MiB/t`;
+
+          document.getElementById('m-tps').innerHTML = d.overall_tps.toFixed(2) + ' <span class="fs-6 fw-normal">tok/s</span>';
+          document.getElementById('m-warm-tps').textContent = d.warm_tps.toFixed(2) + ' tok/s';
+          document.getElementById('m-peak-tps').textContent = d.peak_tps.toFixed(2);
+          document.getElementById('m-tpot').textContent = d.tpot_ms.toFixed(1) + ' ms/t';
+          document.getElementById('m-gen-time').innerHTML = (d.gen_ms / 1000).toFixed(2) + ' <span class="fs-6 fw-normal">s</span>';
+          document.getElementById('m-total-time').textContent = (d.total_ms / 1000).toFixed(2) + ' s';
+          document.getElementById('m-tok-cnt').textContent = d.tokens;
+          document.getElementById('m-cur-ram').textContent = d.phys_gib.toFixed(3) + ' GiB';
+          document.getElementById('m-peak-ram').textContent = d.peak_phys_gib.toFixed(3) + 'G';
+          document.getElementById('m-delta-ram').textContent = `${sgn}${d.delta_ram_mib.toFixed(1)} MiB`;
+          document.getElementById('m-ctx-len').textContent = `${d.ctx_tokens.toLocaleString()} / ${maxSeqCap.toLocaleString()}`;
+          document.getElementById('hdr-phys').textContent = d.phys_gib.toFixed(2) + 'G';
+          document.getElementById('hdr-rss').textContent = d.rss_gib.toFixed(2) + 'G';
+          document.getElementById('hdr-metal').textContent = d.metal_gib.toFixed(2) + 'G';
+
+          document.getElementById('m-avg-tok').innerHTML = d.avg_tok_pass.toFixed(2) + ' <span class="fs-6 fw-normal">tok/pass</span>';
+          document.getElementById('m-acc-pct').textContent = d.acc_pct.toFixed(1) + '%';
+          document.getElementById('m-tree-b').textContent = d.tree_b;
+          document.getElementById('m-fast49k').textContent = d.fast_49k;
+          document.getElementById('m-passes').textContent = d.verify_passes;
+          document.getElementById('m-hit-rate').textContent = d.hit_rate.toFixed(1) + '%';
+          document.getElementById('m-gdsf').textContent = `${d.gdsf_pop}/${d.gdsf_cap}`;
+          document.getElementById('m-bypass').textContent = d.bypasses;
+          document.getElementById('m-markov').textContent = d.markov;
+          document.getElementById('m-nvme-tok').textContent = d.nvme_per_tok.toFixed(2) + ' MiB/t';
+
+          activeTurn.elMeta.textContent = `${d.tokens} tok · ${d.overall_tps.toFixed(1)} tok/s`;
+          if (typeof d.active_top_k === 'number' && typeof d.base_top_k === 'number') {
+            const pmTag = prefillMode === 'ultra' ? 'ULTRA' : (prefillMode === 'turbo' ? 'ADAPTIVE' : 'EXACT');
+            const hudModeEl = document.getElementById('hud-mode');
+            const floorK = typeof d.floor_top_k === 'number' ? d.floor_top_k : d.base_top_k;
+            const uCnt = d.topk_u_boosts || 0;
+            const dsCnt = d.topk_downshifts || 0;
+            if (d.topk_downshift_mode) {
+              const modeTxt = d.topk_downshifted
+                ? (d.active_top_k >= 7 ? `Top-8→${d.active_top_k} SMOOTH` : `Top-8→${d.active_top_k} FAST`)
+                : `Top-8 EXACT`;
+              if (hudModeEl) hudModeEl.textContent = `${modeTxt} (Drop ${dsCnt}×) · ${reasoningEffort.toUpperCase()} · ${pmTag}`;
+              if (activeTurn.elTopKBadge) {
+                activeTurn.elTopKBadge.className = d.topk_downshifted
+                  ? (d.active_top_k >= 7 ? 'badge text-bg-info mono' : 'badge text-bg-success mono')
+                  : 'badge text-bg-primary-subtle border border-primary-subtle text-primary-emphasis mono';
+                activeTurn.elTopKBadge.textContent = modeTxt;
+              }
+            } else if (d.topk_escalated) {
+              const modeTxt = d.topk_sticky ? `Top-${d.base_top_k}→${d.active_top_k} STICKY` : `Top-${d.base_top_k}→${d.active_top_k} AUTO`;
+              if (hudModeEl) hudModeEl.textContent = `${modeTxt} · ${reasoningEffort.toUpperCase()} · ${pmTag}`;
+              if (activeTurn.elTopKBadge) {
+                activeTurn.elTopKBadge.className = 'badge text-bg-warning mono';
+                activeTurn.elTopKBadge.textContent = modeTxt;
+              }
+            } else if (d.topk_u_boosted) {
+              const modeTxt = `Top-${floorK}→${d.active_top_k} U-GATE`;
+              if (hudModeEl) hudModeEl.textContent = `${modeTxt} · ${reasoningEffort.toUpperCase()} · ${pmTag}`;
+              if (activeTurn.elTopKBadge) {
+                activeTurn.elTopKBadge.className = 'badge text-bg-info mono';
+                activeTurn.elTopKBadge.textContent = modeTxt;
+              }
+            } else if (d.topk_escalations > 0 || uCnt > 0) {
+              const stepTag = floorK > d.base_top_k ? `Top-${d.base_top_k}→8→${floorK}` : `Top-${d.base_top_k}→8`;
+              if (hudModeEl) hudModeEl.textContent = `Top-${d.active_top_k} (Auto ${d.topk_escalations}× · U:${uCnt}) · ${reasoningEffort.toUpperCase()} · ${pmTag}`;
+              if (activeTurn.elTopKBadge) {
+                activeTurn.elTopKBadge.className = 'badge text-bg-success-subtle border border-success-subtle text-success-emphasis mono';
+                activeTurn.elTopKBadge.textContent = `Auto ${stepTag} (${d.topk_escalations}× · U:${uCnt})`;
+              }
+            }
+          }
+
+          if (tpsSeries.length >= 400) {
+            tpsSeries.shift(); overallSeries.shift(); physRamSeries.shift(); rssRamSeries.shift();
+          }
+          tpsSeries.push(d.instant_tps);
+          overallSeries.push(d.overall_tps);
+          physRamSeries.push(d.phys_gib);
+          rssRamSeries.push(d.rss_gib);
+
+          document.getElementById('chart-tps-lbl').textContent = `Instant: ${d.instant_tps.toFixed(1)} · Avg: ${d.overall_tps.toFixed(1)} tok/s`;
+          document.getElementById('chart-ram-lbl').textContent = `Ask: ${d.ask_phys_gib.toFixed(3)}G → Now: ${d.phys_gib.toFixed(3)}G`;
+          redrawAllCharts();
+          updateXray(d);
+        } else if (curEvent === 'done') {
+          hasChatTurn = !isNiah;
+          scheduleTurnRender(true);
+          activeTurn.elSpin.classList.add('d-none');
+          const sgn = d.delta_ram_mib >= 0 ? '+' : '';
+          activeTurn.elFoot.classList.remove('d-none');
+          const floorK = typeof d.floor_top_k === 'number' ? d.floor_top_k : d.base_top_k;
+          const uCnt = d.topk_u_boosts || 0;
+          const uToks = d.topk_u_tokens || 0;
+          const dsCnt = d.topk_downshifts || 0;
+          const dsToks = d.topk_downshifted_tokens || 0;
+          const stepTag = floorK > d.base_top_k ? `Top-${d.base_top_k}→8→${floorK}` : `Top-${d.base_top_k}→8`;
+          let autoTag = '';
+          if (d.topk_downshift_mode) {
+            autoTag = ` · Auto 8→6 (Drop ${dsCnt}×/${dsToks}t)`;
+          } else if (d.topk_escalations > 0 || uCnt > 0) {
+            autoTag = ` · Auto ${stepTag} (${d.topk_escalations}×/${d.topk_escalated_tokens}t · U:${uCnt}×/${uToks}t${d.topk_sticky ? ' · STICKY' : ''})`;
+          }
+          activeTurn.elFoot.textContent =
+            `${d.tokens} tok · Decode ${d.overall_tps.toFixed(1)} tok/s (Warm ${d.warm_tps.toFixed(1)}) · Prefill ${d.prefill_tps.toFixed(1)} tok/s (${d.ttft_ms.toFixed(0)}ms) · RAM ${d.end_phys_gib.toFixed(3)} GiB (${sgn}${d.delta_ram_mib.toFixed(1)} MiB) · Hit ${d.hit_rate.toFixed(1)}%${autoTag}`;
+          if (d.topk_downshift_mode && activeTurn.elTopKBadge) {
+            activeTurn.elTopKBadge.className = 'badge text-bg-success-subtle border border-success-subtle text-success-emphasis mono';
+            activeTurn.elTopKBadge.textContent = `Auto 8→6 (${dsCnt}× · ${dsToks}t)`;
+          } else if ((d.topk_escalations > 0 || uCnt > 0) && activeTurn.elTopKBadge) {
+            activeTurn.elTopKBadge.className = d.topk_sticky
+              ? 'badge text-bg-warning mono'
+              : 'badge text-bg-success-subtle border border-success-subtle text-success-emphasis mono';
+            activeTurn.elTopKBadge.textContent = `Auto ${stepTag} (${d.topk_escalations}× · U:${uCnt})`;
+          }
+          updateHudMode();
+
+          if (activeTurn.expectedNiahKey) {
+            const hit = activeTurn.raw.includes(activeTurn.expectedNiahKey);
+            const msg = hit
+              ? `✅ NIAH EXACT HIT! Found "${activeTurn.expectedNiahKey}" at token #${activeTurn.niahNeedlePos.toLocaleString()} / ${d.prompt_tokens.toLocaleString()} tok`
+              : `❌ NIAH MISS — "${activeTurn.expectedNiahKey}" not found (needle #${activeTurn.niahNeedlePos.toLocaleString()} / ${d.prompt_tokens.toLocaleString()} tok)`;
+            const cls = 'alert mono small py-2 mb-2 ' + (hit ? 'alert-success' : 'alert-danger');
+            activeTurn.elVerdict.className = cls;
+            activeTurn.elVerdict.textContent = msg;
+            const lv = document.getElementById('niah-lab-verdict');
+            lv.className = cls;
+            lv.textContent = msg;
+            document.getElementById('niah-status-badge').className = hit ? 'badge text-bg-success mono' : 'badge text-bg-danger mono';
+            document.getElementById('niah-status-badge').textContent = hit ? 'EXACT HIT' : 'MISS';
+          }
+
+          appendHistoryRow(prompt, d);
+          statusTag.className = 'badge text-bg-success mono';
+          statusTag.textContent = curLang === 'vi' ? 'HOÀN TẤT' : 'DONE';
+        }
+      }
+    }
+  } catch (e) {
+    scheduleTurnRender(true);
+    if (activeTurn && activeTurn.elSpin) activeTurn.elSpin.classList.add('d-none');
+    if (e && e.name === 'AbortError') {
+      statusTag.className = 'badge text-bg-danger mono';
+      statusTag.textContent = curLang === 'vi' ? 'ĐÃ DỪNG' : 'STOPPED';
+    } else {
+      statusTag.className = 'badge text-bg-danger mono';
+      statusTag.textContent = curLang === 'vi' ? 'LỖI' : 'ERROR';
+      if (activeTurn) {
+        activeTurn.elAns.innerHTML += `<div class="alert alert-danger small mt-2 mb-0">${escapeHtml(String(e))}</div>`;
+      }
+    }
+  } finally {
+    stopPrefillTicker();
+    pfBox.classList.add('d-none');
+    isGenerating = false;
+    activeAbortCtrl = null;
+    document.getElementById('live-dot').className = 'live-dot';
+    document.getElementById('btn-run').classList.remove('d-none');
+    document.getElementById('btn-stop').classList.add('d-none');
+    document.getElementById('btn-niah').disabled = false;
+    document.getElementById('btn-niah-stop').classList.add('d-none');
+    updateHudMode();
+    pollStatus();
+  }
+}
+
+/* OpenAI API Explorer & Live Tester */
+function refreshOpenAiSnippets() {
+  const origin = window.location.origin;
+  const baseUrl = origin + '/v1';
+  document.getElementById('side-openai-url').value = baseUrl;
+  document.getElementById('oai-base-url').value = baseUrl;
+
+  document.getElementById('code-curl').textContent =
+`# 1. List models
+curl ${baseUrl}/models
+
+# 2. Chat Completions (Streaming SSE + Reasoning)
+curl ${baseUrl}/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer sk-local-qwen4" \\
+  -d '{
+    "model": "${serverModelId}",
+    "messages": [
+      {"role": "system", "content": "Bạn là trợ lý lập trình ngắn gọn."},
+      {"role": "user", "content": "Viết hàm fibonacci(n) bằng Rust."}
+    ],
+    "reasoning_effort": "low",
+    "temperature": 0.0,
+    "max_tokens": 512,
+    "stream": true,
+    "stream_options": {"include_usage": true}
+  }'`;
+
+  document.getElementById('code-python').textContent =
+`from openai import OpenAI
+
+client = OpenAI(
+    base_url="${baseUrl}",
+    api_key="sk-local-qwen4",
+)
+
+stream = client.chat.completions.create(
+    model="${serverModelId}",
+    messages=[
+        {"role": "user", "content": "Giải thích Unified Memory trên Apple Silicon trong 3 ý."}
+    ],
+    extra_body={"reasoning_effort": "low"},
+    temperature=0.0,
+    stream=True,
+    stream_options={"include_usage": True},
+)
+
+for chunk in stream:
+    if chunk.choices:
+        delta = chunk.choices[0].delta
+        reason = getattr(delta, "reasoning_content", None)
+        if reason:
+            print(f"\\033[95m{reason}\\033[0m", end="", flush=True)
+        if delta.content:
+            print(delta.content, end="", flush=True)
+print()`;
+
+  document.getElementById('code-js').textContent =
+`import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "${baseUrl}",
+  apiKey: "sk-local-qwen4",
+});
+
+const res = await client.chat.completions.create({
+  model: "${serverModelId}",
+  messages: [{ role: "user", content: "Hello from Node.js!" }],
+  temperature: 0.0,
+  stream: false,
+});
+
+console.log("Reasoning:", res.choices[0].message.reasoning_content);
+console.log("Answer:", res.choices[0].message.content);
+console.log("Usage:", res.usage);`;
+
+  document.getElementById('code-apps').textContent =
+`Open WebUI / Cherry Studio / Cline / Roo Code / Continue.dev:
+  • Provider:     OpenAI Compatible
+  • Base URL:     ${baseUrl}
+  • API Key:      sk-local-qwen4   (bất kỳ chuỗi nào)
+  • Model ID:     ${serverModelId}
+  • Context:      131072 (128K tokens)
+
+Lưu ý:
+  • Server chia sẻ chung model đã nạp trong RAM với Web UI & Qwen4Studio.app (0 MiB nhân đôi RAM).
+  • Muốn tắt <think> cho các IDE agent: gửi "reasoning_effort": "off" hoặc "enable_thinking": false.`;
+}
+
+function copyActiveSnippet() {
+  const activePane = document.querySelector('#view-openai .tab-pane.active pre');
+  if (activePane) copyText(activePane.textContent);
+}
+
+async function testOpenAiModels() {
+  const out = document.getElementById('oai-test-out');
+  const meta = document.getElementById('oai-test-meta');
+  const t0 = performance.now();
+  out.textContent = 'GET /v1/models ...';
+  try {
+    const r = await fetch('/v1/models');
+    const json = await r.json();
+    meta.textContent = `HTTP ${r.status} · ${(performance.now() - t0).toFixed(1)} ms`;
+    out.textContent = JSON.stringify(json, null, 2);
+  } catch (e) {
+    meta.textContent = 'ERROR';
+    out.textContent = String(e);
+  }
+}
+
+function stopOpenAiTest() {
+  if (oaiAbortCtrl) { oaiAbortCtrl.abort(); oaiAbortCtrl = null; }
+}
+
+async function testOpenAiChat() {
+  const out = document.getElementById('oai-test-out');
+  const meta = document.getElementById('oai-test-meta');
+  const btnSend = document.getElementById('btn-oai-send');
+  const btnStop = document.getElementById('btn-oai-stop');
+  const prompt = document.getElementById('oai-test-prompt').value.trim();
+  if (!prompt) return;
+
+  const isStream = document.getElementById('oai-test-stream').checked;
+  const body = {
+    model: serverModelId,
+    messages: [{ role: 'user', content: prompt }],
+    reasoning_effort: document.getElementById('oai-test-reasoning').value,
+    max_tokens: parseInt(document.getElementById('oai-test-max').value || '128', 10),
+    temperature: 0.0,
+    stream: isStream,
+    stream_options: { include_usage: true }
+  };
+
+  oaiAbortCtrl = new AbortController();
+  btnSend.disabled = true;
+  btnStop.classList.remove('d-none');
+  const t0 = performance.now();
+  out.textContent = `POST /v1/chat/completions (stream=${isStream})...\n`;
+  meta.textContent = 'Running...';
+
+  try {
+    const r = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer sk-local-qwen4' },
+      body: JSON.stringify(body),
+      signal: oaiAbortCtrl.signal
+    });
+    if (!isStream) {
+      const json = await r.json();
+      meta.textContent = `HTTP ${r.status} · ${(performance.now() - t0).toFixed(0)} ms`;
+      out.textContent = JSON.stringify(json, null, 2);
+      return;
+    }
+
+    const reader = r.body.getReader();
+    const dec = new TextDecoder('utf-8');
+    let buf = '', reason = '', content = '', usage = null, timings = null, ttft = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        for (const ln of block.split('\n')) {
+          if (!ln.startsWith('data:')) continue;
+          const payload = ln.slice(5).trim();
+          if (payload === '[DONE]') continue;
+          const chunk = JSON.parse(payload);
+          if (chunk.usage) usage = chunk.usage;
+          if (chunk.timings) timings = chunk.timings;
+          const delta = chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
+          if (delta) {
+            if (!ttft && (delta.reasoning_content || delta.content)) ttft = performance.now() - t0;
+            if (delta.reasoning_content) reason += delta.reasoning_content;
+            if (delta.content) content += delta.content;
+          }
+          let view = '';
+          if (reason) view += `[reasoning_content]\n${reason}\n\n`;
+          view += `[content]\n${content}`;
+          if (usage) view += `\n\n[usage]\n${JSON.stringify(usage)}`;
+          if (timings) view += `\n\n[timings]\n${JSON.stringify(timings)}`;
+          out.textContent = view;
+          out.scrollTop = out.scrollHeight;
+        }
+      }
+    }
+    meta.textContent = `HTTP ${r.status} · TTFT ${ttft.toFixed(0)}ms · Total ${(performance.now() - t0).toFixed(0)}ms`;
+  } catch (e) {
+    meta.textContent = e && e.name === 'AbortError' ? 'Aborted' : 'ERROR';
+    out.textContent += '\n' + String(e);
+  } finally {
+    btnSend.disabled = false;
+    btnStop.classList.add('d-none');
+    oaiAbortCtrl = null;
+  }
+}
+
+async function runConcurrentAbBench() {
+  const out = document.getElementById('oai-test-out');
+  const meta = document.getElementById('oai-test-meta');
+  const btnSend = document.getElementById('btn-oai-send');
+  const btnBench = document.getElementById('btn-oai-bench');
+  const btnStop = document.getElementById('btn-oai-stop');
+
+  oaiAbortCtrl = new AbortController();
+  const sig = oaiAbortCtrl.signal;
+  btnSend.disabled = true;
+  if (btnBench) btnBench.disabled = true;
+  btnStop.classList.remove('d-none');
+
+  const SHARED_SYS =
+    'You are a senior Rust and Apple Metal GPU systems engineer optimizing Qwen4-35B-A3B inference on Apple Silicon Unified Memory with zero external crates and NVMe F_NOCACHE expert streaming. Be accurate, concrete, and concise.';
+  const TASKS = [
+    {
+      label: 'T1(Rust/PrefixA)',
+      messages: [
+        { role: 'system', content: SHARED_SYS },
+        { role: 'user', content: 'Write a concise Rust zero-allocation ring buffer struct RingSlot<const N: usize> with push/get and a brief 3-bullet complexity explanation.' }
+      ]
+    },
+    {
+      label: 'T2(Three.js)',
+      messages: [
+        { role: 'user', content: 'Write a clean, concise Three.js ES module helper class SmoothOrbitRig wrapping OrbitControls damping, target lerp, and window resize handling.' }
+      ]
+    },
+    {
+      label: 'T3(Metal/PrefixA)',
+      messages: [
+        { role: 'system', content: SHARED_SYS },
+        { role: 'user', content: 'Explain in 4 concise bullet points how MTLStorageModeShared zero-copy buffers and POSIX F_NOCACHE pread work together to avoid OS page-cache bloat.' }
+      ]
+    },
+    {
+      label: 'T4(Vi/Analysis)',
+      messages: [
+        { role: 'user', content: 'So sánh ngắn gọn Unified Memory của Apple Silicon với VRAM rời trên GPU truyền thống theo 5 tiêu chí kỹ thuật (băng thông, zero-copy, dung lượng, tiêu thụ điện, MoE offloading) bằng tiếng Việt.' }
+      ]
+    }
+  ];
+
+  const runWave = async (name, extraBody) => {
+    await fetch('/api/reset', { method: 'POST', signal: sig });
+    const stBefore = await (await fetch('/api/status', { signal: sig })).json();
+    const tWave0 = performance.now();
+    let midHealth = null;
+    let midStatus = null;
+    let midBad = null;
+
+    const midProbe = new Promise((resolve) => {
+      setTimeout(async () => {
+        try {
+          const th0 = performance.now();
+          const rh = await fetch('/health', { signal: sig });
+          const jh = await rh.json();
+          midHealth = { status: rh.status, ms: performance.now() - th0, busy: jh.busy, q: jh.queue_depth };
+
+          const ts0 = performance.now();
+          const rs = await fetch('/api/status', { signal: sig });
+          const js = await rs.json();
+          midStatus = { status: rs.status, ms: performance.now() - ts0, busy: js.busy, q: js.queue_depth };
+
+          const tb0 = performance.now();
+          const rb = await fetch('/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{bad json',
+            signal: sig
+          });
+          midBad = { status: rb.status, ms: performance.now() - tb0 };
+        } catch (_) {}
+        resolve();
+      }, 650);
+    });
+
+    const reqPromises = TASKS.map((t, idx) => {
+      const tr0 = performance.now();
+      return fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: serverModelId,
+          messages: t.messages,
+          reasoning_effort: 'off',
+          max_tokens: 256,
+          temperature: 0.0,
+          stream: false,
+          ...extraBody
+        }),
+        signal: sig
+      }).then(async (r) => {
+        const j = await r.json();
+        const wallMs = performance.now() - tr0;
+        const tm = j.timings || {};
+        const txt = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+        return {
+          idx: idx + 1,
+          label: t.label,
+          http: r.status,
+          wallMs,
+          queueMs: tm.queue_wait_ms || 0,
+          promptTok: tm.prompt_n || 0,
+          genTok: tm.predicted_n || 0,
+          genMs: tm.predicted_ms || 0,
+          tps: tm.predicted_per_second || 0,
+          dsCnt: tm.downshifts || 0,
+          dsTok: tm.downshifted_tokens || 0,
+          autoDs: !!tm.auto_downshift,
+          txt
+        };
+      });
+    });
+
+    const [results] = await Promise.all([Promise.all(reqPromises), midProbe]);
+    const waveMs = performance.now() - tWave0;
+    const stAfter = await (await fetch('/api/status', { signal: sig })).json();
+    const sumTok = results.reduce((a, r) => a + r.genTok, 0);
+    const sumGenMs = results.reduce((a, r) => a + r.genMs, 0);
+    const sumDs = results.reduce((a, r) => a + r.dsCnt, 0);
+    const sumDsTok = results.reduce((a, r) => a + r.dsTok, 0);
+    const aggTps = sumTok / Math.max(0.001, waveMs / 1000);
+    const pureDecodeTps = sumTok / Math.max(0.001, sumGenMs / 1000);
+    const reorders = (stAfter.prefix_reorders || 0) - (stBefore.prefix_reorders || 0);
+    const nvmeDelta = (stAfter.nvme_total_mib || 0) - (stBefore.nvme_total_mib || 0);
+    return {
+      name,
+      waveMs,
+      sumTok,
+      aggTps,
+      pureDecodeTps,
+      sumDs,
+      sumDsTok,
+      reorders,
+      nvmeDelta,
+      nvmePerTok: nvmeDelta / Math.max(1, sumTok),
+      physGib: stAfter.phys_gib || 0,
+      metalGib: stAfter.metal_gib || 0,
+      budgetGib: stAfter.budget_gib || 0,
+      gdsfCap: stAfter.gdsf_cap || 0,
+      gdsfPop: stAfter.gdsf_pop || 0,
+      midHealth,
+      midStatus,
+      midBad,
+      results
+    };
+  };
+
+  try {
+    meta.textContent = 'Warming SLRU cache...';
+    out.textContent = '=== MULTI-THREAD A/B BENCHMARK (4 Concurrent Requests × 256 tok) ===\n[0/2] Warming SLRU hot cache (16 tok)...\n';
+    await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: serverModelId,
+        messages: [{ role: 'user', content: 'Say OK.' }],
+        reasoning_effort: 'off',
+        max_tokens: 16,
+        temperature: 0.0,
+        stream: false
+      }),
+      signal: sig
+    });
+
+    meta.textContent = 'Wave 1/2: Auto 8→6 (4 concurrent)...';
+    out.textContent += '[1/2] Running Wave 1: Auto 8→6 (default, 4 concurrent HTTP threads)...\n';
+    const wAuto = await runWave('Auto 8→6 (Default)', {});
+
+    meta.textContent = 'Wave 2/2: Exact Top-8 (4 concurrent)...';
+    out.textContent += `  -> Done in ${(wAuto.waveMs / 1000).toFixed(2)}s | ${wAuto.sumTok} tok | Decode ${wAuto.pureDecodeTps.toFixed(2)} tok/s | Agg ${wAuto.aggTps.toFixed(2)} tok/s | Drop ${wAuto.sumDs}x/${wAuto.sumDsTok}t | NVMe ${wAuto.nvmePerTok.toFixed(2)} MiB/t\n`;
+    out.textContent += '[2/2] Running Wave 2: Exact Top-8 (moe_top_k=8, auto_downshift=false, 4 concurrent)...\n';
+    const wTop8 = await runWave('Exact Top-8', { moe_top_k: 8, auto_downshift: false });
+
+    const fmtWave = (w) => {
+      const lines = [
+        `--- ${w.name} ---`,
+        `Wall: ${(w.waveMs / 1000).toFixed(2)}s | Total: ${w.sumTok} tok | Decode: ${w.pureDecodeTps.toFixed(2)} tok/s | Aggregate(incl. prefill+queue): ${w.aggTps.toFixed(2)} tok/s`,
+        `Downshift: ${w.sumDs}x (${w.sumDsTok} tok = ${(w.sumDsTok * 100 / Math.max(1, w.sumTok)).toFixed(1)}%) | Prefix-Reorders: ${w.reorders} | NVMe: ${w.nvmeDelta.toFixed(1)} MiB (${w.nvmePerTok.toFixed(2)} MiB/t)`,
+        `RAM: Phys ${w.physGib.toFixed(3)} / ${w.budgetGib.toFixed(2)} GiB | Metal ${w.metalGib.toFixed(2)} GiB | SLRU ${w.gdsfPop}/${w.gdsfCap}`,
+        `Mid-flight: /health=${w.midHealth ? `${w.midHealth.status} ${w.midHealth.ms.toFixed(1)}ms (busy=${w.midHealth.busy},q=${w.midHealth.q})` : 'n/a'} | /status=${w.midStatus ? `${w.midStatus.status} ${w.midStatus.ms.toFixed(1)}ms` : 'n/a'} | BadJSON=${w.midBad ? `${w.midBad.status} ${w.midBad.ms.toFixed(1)}ms` : 'n/a'}`
+      ];
+      w.results.forEach((r) => {
+        lines.push(`  #${r.idx} ${r.label}: HTTP ${r.http} | ${r.genTok}t @ ${r.tps.toFixed(1)} tok/s | wait=${r.queueMs.toFixed(0)}ms | wall=${(r.wallMs / 1000).toFixed(2)}s | ds=${r.dsCnt}x/${r.dsTok}t (auto=${r.autoDs})`);
+      });
+      return lines.join('\n');
+    };
+
+    const pctDecode = ((wAuto.pureDecodeTps - wTop8.pureDecodeTps) / Math.max(0.01, wTop8.pureDecodeTps)) * 100;
+    const pctAgg = ((wAuto.aggTps - wTop8.aggTps) / Math.max(0.01, wTop8.aggTps)) * 100;
+    const pctNvme = ((wAuto.nvmePerTok - wTop8.nvmePerTok) / Math.max(0.01, wTop8.nvmePerTok)) * 100;
+    const exactMatches = wAuto.results.filter((r, i) => r.txt === wTop8.results[i].txt).length;
+
+    const report = [
+      `=== A/B MULTI-THREAD BENCHMARK (4 Concurrent Requests × 256 tok @ ${wAuto.budgetGib.toFixed(2)} GiB) ===`,
+      '',
+      fmtWave(wAuto),
+      '',
+      fmtWave(wTop8),
+      '',
+      '=== DELTA (Auto 8→6 vs Exact Top-8) ===',
+      `Decode Speed:    ${wAuto.pureDecodeTps.toFixed(2)} vs ${wTop8.pureDecodeTps.toFixed(2)} tok/s (${pctDecode >= 0 ? '+' : ''}${pctDecode.toFixed(1)}%)`,
+      `Aggregate Speed: ${wAuto.aggTps.toFixed(2)} vs ${wTop8.aggTps.toFixed(2)} tok/s (${pctAgg >= 0 ? '+' : ''}${pctAgg.toFixed(1)}%)`,
+      `NVMe Bandwidth:  ${wAuto.nvmePerTok.toFixed(2)} vs ${wTop8.nvmePerTok.toFixed(2)} MiB/tok (${pctNvme >= 0 ? '+' : ''}${pctNvme.toFixed(1)}%)`,
+      `Bit-Exact Text:  ${exactMatches}/4 tasks identical char-for-char`,
+    ].join('\n');
+    out.textContent = report;
+    meta.textContent = `DONE · Auto ${wAuto.pureDecodeTps.toFixed(1)} vs Top-8 ${wTop8.pureDecodeTps.toFixed(1)} tok/s`;
+  } catch (e) {
+    meta.textContent = e && e.name === 'AbortError' ? 'Aborted' : 'ERROR';
+    out.textContent += '\nERROR: ' + String(e);
+  } finally {
+    btnSend.disabled = false;
+    if (btnBench) btnBench.disabled = false;
+    btnStop.classList.add('d-none');
+    oaiAbortCtrl = null;
+  }
+}
+
+/* Init */
+(function init() {
+  const savedTheme = safeStoreGet('q4_theme', window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+  applyTheme(savedTheme);
+  applyLang(safeStoreGet('q4_lang', 'vi'));
+  syncVisionModeUI(safeStoreGet('q4_vision_mode', 'hybrid'));
+  refreshOpenAiSnippets();
+  setupDragDrop();
+  updateHudMode();
+
+  const ta = document.getElementById('prompt-input');
+  ta.addEventListener('input', () => autoGrowTextarea(ta));
+  ta.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (((e.metaKey || e.ctrlKey) && e.key === 'Enter') || (e.key === 'Enter' && !e.shiftKey && window.innerWidth >= 768)) {
+      e.preventDefault();
+      runQuery();
+    }
+  });
+  document.getElementById('opt-topk').addEventListener('change', updateHudMode);
+
+  if (window.ResizeObserver) {
+    const ro = new ResizeObserver(() => redrawAllCharts());
+    ['canvas-spark-tps', 'canvas-tps', 'canvas-ram'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) ro.observe(el);
+    });
+  }
+  window.addEventListener('resize', redrawAllCharts);
+
+  pollStatus();
+  setInterval(pollStatus, 2500);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,760 @@
+{
+ "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+ "note": "MTP layer (blk.40) from Qwen/Qwen4-35B-A3B commit e45bb95 (December 7, 2026), Q4_K with BF16 indexer projections, as in the current model files",
+ "patch_size": 486792192,
+ "patch_sha256": "05cb20f2a2d2b78535ddf8fdd2a3463feb179c9904f117d1584dd90516bfad7f",
+ "builds": [
+  {
+   "file": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+   "size": 13386391840,
+   "old_sha256": "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3",
+   "new_sha256": "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11",
+   "tensors": [
+    {
+     "name": "blk.40.attn_k.weight",
+     "offset": 12899599648,
+     "length": 589824,
+     "patch_offset": 0
+    },
+    {
+     "name": "blk.40.attn_k_norm.weight",
+     "offset": 12900189472,
+     "length": 1024,
+     "patch_offset": 589824
+    },
+    {
+     "name": "blk.40.attn_output.weight",
+     "offset": 12900190496,
+     "length": 4718592,
+     "patch_offset": 590848
+    },
+    {
+     "name": "blk.40.attn_q.weight",
+     "offset": 12904909088,
+     "length": 9437184,
+     "patch_offset": 5309440
+    },
+    {
+     "name": "blk.40.attn_q_norm.weight",
+     "offset": 12914346272,
+     "length": 1024,
+     "patch_offset": 14746624
+    },
+    {
+     "name": "blk.40.attn_v.weight",
+     "offset": 12914347296,
+     "length": 589824,
+     "patch_offset": 14747648
+    },
+    {
+     "name": "blk.40.ffn_down_exps.weight",
+     "offset": 12914937120,
+     "length": 150994944,
+     "patch_offset": 15337472
+    },
+    {
+     "name": "blk.40.ffn_down_shexp.weight",
+     "offset": 13065932064,
+     "length": 589824,
+     "patch_offset": 166332416
+    },
+    {
+     "name": "blk.40.ffn_gate_exps.weight",
+     "offset": 13066521888,
+     "length": 150994944,
+     "patch_offset": 166922240
+    },
+    {
+     "name": "blk.40.ffn_gate_inp.weight",
+     "offset": 13217516832,
+     "length": 2097152,
+     "patch_offset": 317917184
+    },
+    {
+     "name": "blk.40.ffn_gate_inp_shexp.weight",
+     "offset": 13219613984,
+     "length": 8192,
+     "patch_offset": 320014336
+    },
+    {
+     "name": "blk.40.ffn_gate_shexp.weight",
+     "offset": 13219622176,
+     "length": 589824,
+     "patch_offset": 320022528
+    },
+    {
+     "name": "blk.40.ffn_up_exps.weight",
+     "offset": 13220212000,
+     "length": 150994944,
+     "patch_offset": 320612352
+    },
+    {
+     "name": "blk.40.ffn_up_shexp.weight",
+     "offset": 13371206944,
+     "length": 589824,
+     "patch_offset": 471607296
+    },
+    {
+     "name": "blk.40.hc_attn_down_inject.weight",
+     "offset": 13371796768,
+     "length": 1198080,
+     "patch_offset": 472197120
+    },
+    {
+     "name": "blk.40.hc_attn_norm.weight",
+     "offset": 13372994848,
+     "length": 32768,
+     "patch_offset": 473395200
+    },
+    {
+     "name": "blk.40.hc_attn_up.weight",
+     "offset": 13373027616,
+     "length": 1179648,
+     "patch_offset": 473427968
+    },
+    {
+     "name": "blk.40.hc_ffn_down_inject.weight",
+     "offset": 13374207264,
+     "length": 1198080,
+     "patch_offset": 474607616
+    },
+    {
+     "name": "blk.40.hc_ffn_norm.weight",
+     "offset": 13375405344,
+     "length": 32768,
+     "patch_offset": 475805696
+    },
+    {
+     "name": "blk.40.hc_ffn_up.weight",
+     "offset": 13375438112,
+     "length": 1179648,
+     "patch_offset": 475838464
+    },
+    {
+     "name": "blk.40.indexer.k_norm.weight",
+     "offset": 13376617760,
+     "length": 512,
+     "patch_offset": 477018112
+    },
+    {
+     "name": "blk.40.indexer.k_proj.weight",
+     "offset": 13376618272,
+     "length": 524288,
+     "patch_offset": 477018624
+    },
+    {
+     "name": "blk.40.indexer.q_norm.weight",
+     "offset": 13377142560,
+     "length": 512,
+     "patch_offset": 477542912
+    },
+    {
+     "name": "blk.40.indexer.q_proj.weight",
+     "offset": 13377143072,
+     "length": 2097152,
+     "patch_offset": 477543424
+    },
+    {
+     "name": "blk.40.nextn.eh_proj.weight",
+     "offset": 13379240224,
+     "length": 4718592,
+     "patch_offset": 479640576
+    },
+    {
+     "name": "blk.40.nextn.enorm.weight",
+     "offset": 13383958816,
+     "length": 8192,
+     "patch_offset": 484359168
+    },
+    {
+     "name": "blk.40.nextn.hc_head_down.weight",
+     "offset": 13383967008,
+     "length": 1179648,
+     "patch_offset": 484367360
+    },
+    {
+     "name": "blk.40.nextn.hc_head_norm.weight",
+     "offset": 13385146656,
+     "length": 32768,
+     "patch_offset": 485547008
+    },
+    {
+     "name": "blk.40.nextn.hc_head_up.weight",
+     "offset": 13385179424,
+     "length": 1179648,
+     "patch_offset": 485579776
+    },
+    {
+     "name": "blk.40.nextn.hnorm.weight",
+     "offset": 13386359072,
+     "length": 32768,
+     "patch_offset": 486759424
+    }
+   ]
+  },
+  {
+   "file": "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf",
+   "size": 14462927136,
+   "old_sha256": "a9664f034322c58aa2f2ccc39e7dc98e4b794ffcb835493eff1580a82b45071d",
+   "new_sha256": "a8b4b6a39d44fb17547b1fecf2882d59cd9b49de3c2c67ac666c2cbccfc28de8",
+   "tensors": [
+    {
+     "name": "blk.40.attn_k.weight",
+     "offset": 13976134944,
+     "length": 589824,
+     "patch_offset": 0
+    },
+    {
+     "name": "blk.40.attn_k_norm.weight",
+     "offset": 13976724768,
+     "length": 1024,
+     "patch_offset": 589824
+    },
+    {
+     "name": "blk.40.attn_output.weight",
+     "offset": 13976725792,
+     "length": 4718592,
+     "patch_offset": 590848
+    },
+    {
+     "name": "blk.40.attn_q.weight",
+     "offset": 13981444384,
+     "length": 9437184,
+     "patch_offset": 5309440
+    },
+    {
+     "name": "blk.40.attn_q_norm.weight",
+     "offset": 13990881568,
+     "length": 1024,
+     "patch_offset": 14746624
+    },
+    {
+     "name": "blk.40.attn_v.weight",
+     "offset": 13990882592,
+     "length": 589824,
+     "patch_offset": 14747648
+    },
+    {
+     "name": "blk.40.ffn_down_exps.weight",
+     "offset": 13991472416,
+     "length": 150994944,
+     "patch_offset": 15337472
+    },
+    {
+     "name": "blk.40.ffn_down_shexp.weight",
+     "offset": 14142467360,
+     "length": 589824,
+     "patch_offset": 166332416
+    },
+    {
+     "name": "blk.40.ffn_gate_exps.weight",
+     "offset": 14143057184,
+     "length": 150994944,
+     "patch_offset": 166922240
+    },
+    {
+     "name": "blk.40.ffn_gate_inp.weight",
+     "offset": 14294052128,
+     "length": 2097152,
+     "patch_offset": 317917184
+    },
+    {
+     "name": "blk.40.ffn_gate_inp_shexp.weight",
+     "offset": 14296149280,
+     "length": 8192,
+     "patch_offset": 320014336
+    },
+    {
+     "name": "blk.40.ffn_gate_shexp.weight",
+     "offset": 14296157472,
+     "length": 589824,
+     "patch_offset": 320022528
+    },
+    {
+     "name": "blk.40.ffn_up_exps.weight",
+     "offset": 14296747296,
+     "length": 150994944,
+     "patch_offset": 320612352
+    },
+    {
+     "name": "blk.40.ffn_up_shexp.weight",
+     "offset": 14447742240,
+     "length": 589824,
+     "patch_offset": 471607296
+    },
+    {
+     "name": "blk.40.hc_attn_down_inject.weight",
+     "offset": 14448332064,
+     "length": 1198080,
+     "patch_offset": 472197120
+    },
+    {
+     "name": "blk.40.hc_attn_norm.weight",
+     "offset": 14449530144,
+     "length": 32768,
+     "patch_offset": 473395200
+    },
+    {
+     "name": "blk.40.hc_attn_up.weight",
+     "offset": 14449562912,
+     "length": 1179648,
+     "patch_offset": 473427968
+    },
+    {
+     "name": "blk.40.hc_ffn_down_inject.weight",
+     "offset": 14450742560,
+     "length": 1198080,
+     "patch_offset": 474607616
+    },
+    {
+     "name": "blk.40.hc_ffn_norm.weight",
+     "offset": 14451940640,
+     "length": 32768,
+     "patch_offset": 475805696
+    },
+    {
+     "name": "blk.40.hc_ffn_up.weight",
+     "offset": 14451973408,
+     "length": 1179648,
+     "patch_offset": 475838464
+    },
+    {
+     "name": "blk.40.indexer.k_norm.weight",
+     "offset": 14453153056,
+     "length": 512,
+     "patch_offset": 477018112
+    },
+    {
+     "name": "blk.40.indexer.k_proj.weight",
+     "offset": 14453153568,
+     "length": 524288,
+     "patch_offset": 477018624
+    },
+    {
+     "name": "blk.40.indexer.q_norm.weight",
+     "offset": 14453677856,
+     "length": 512,
+     "patch_offset": 477542912
+    },
+    {
+     "name": "blk.40.indexer.q_proj.weight",
+     "offset": 14453678368,
+     "length": 2097152,
+     "patch_offset": 477543424
+    },
+    {
+     "name": "blk.40.nextn.eh_proj.weight",
+     "offset": 14455775520,
+     "length": 4718592,
+     "patch_offset": 479640576
+    },
+    {
+     "name": "blk.40.nextn.enorm.weight",
+     "offset": 14460494112,
+     "length": 8192,
+     "patch_offset": 484359168
+    },
+    {
+     "name": "blk.40.nextn.hc_head_down.weight",
+     "offset": 14460502304,
+     "length": 1179648,
+     "patch_offset": 484367360
+    },
+    {
+     "name": "blk.40.nextn.hc_head_norm.weight",
+     "offset": 14461681952,
+     "length": 32768,
+     "patch_offset": 485547008
+    },
+    {
+     "name": "blk.40.nextn.hc_head_up.weight",
+     "offset": 14461714720,
+     "length": 1179648,
+     "patch_offset": 485579776
+    },
+    {
+     "name": "blk.40.nextn.hnorm.weight",
+     "offset": 14462894368,
+     "length": 32768,
+     "patch_offset": 486759424
+    }
+   ]
+  },
+  {
+   "file": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+   "size": 15537914144,
+   "old_sha256": "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d",
+   "new_sha256": "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033",
+   "tensors": [
+    {
+     "name": "blk.40.attn_k.weight",
+     "offset": 15051121952,
+     "length": 589824,
+     "patch_offset": 0
+    },
+    {
+     "name": "blk.40.attn_k_norm.weight",
+     "offset": 15051711776,
+     "length": 1024,
+     "patch_offset": 589824
+    },
+    {
+     "name": "blk.40.attn_output.weight",
+     "offset": 15051712800,
+     "length": 4718592,
+     "patch_offset": 590848
+    },
+    {
+     "name": "blk.40.attn_q.weight",
+     "offset": 15056431392,
+     "length": 9437184,
+     "patch_offset": 5309440
+    },
+    {
+     "name": "blk.40.attn_q_norm.weight",
+     "offset": 15065868576,
+     "length": 1024,
+     "patch_offset": 14746624
+    },
+    {
+     "name": "blk.40.attn_v.weight",
+     "offset": 15065869600,
+     "length": 589824,
+     "patch_offset": 14747648
+    },
+    {
+     "name": "blk.40.ffn_down_exps.weight",
+     "offset": 15066459424,
+     "length": 150994944,
+     "patch_offset": 15337472
+    },
+    {
+     "name": "blk.40.ffn_down_shexp.weight",
+     "offset": 15217454368,
+     "length": 589824,
+     "patch_offset": 166332416
+    },
+    {
+     "name": "blk.40.ffn_gate_exps.weight",
+     "offset": 15218044192,
+     "length": 150994944,
+     "patch_offset": 166922240
+    },
+    {
+     "name": "blk.40.ffn_gate_inp.weight",
+     "offset": 15369039136,
+     "length": 2097152,
+     "patch_offset": 317917184
+    },
+    {
+     "name": "blk.40.ffn_gate_inp_shexp.weight",
+     "offset": 15371136288,
+     "length": 8192,
+     "patch_offset": 320014336
+    },
+    {
+     "name": "blk.40.ffn_gate_shexp.weight",
+     "offset": 15371144480,
+     "length": 589824,
+     "patch_offset": 320022528
+    },
+    {
+     "name": "blk.40.ffn_up_exps.weight",
+     "offset": 15371734304,
+     "length": 150994944,
+     "patch_offset": 320612352
+    },
+    {
+     "name": "blk.40.ffn_up_shexp.weight",
+     "offset": 15522729248,
+     "length": 589824,
+     "patch_offset": 471607296
+    },
+    {
+     "name": "blk.40.hc_attn_down_inject.weight",
+     "offset": 15523319072,
+     "length": 1198080,
+     "patch_offset": 472197120
+    },
+    {
+     "name": "blk.40.hc_attn_norm.weight",
+     "offset": 15524517152,
+     "length": 32768,
+     "patch_offset": 473395200
+    },
+    {
+     "name": "blk.40.hc_attn_up.weight",
+     "offset": 15524549920,
+     "length": 1179648,
+     "patch_offset": 473427968
+    },
+    {
+     "name": "blk.40.hc_ffn_down_inject.weight",
+     "offset": 15525729568,
+     "length": 1198080,
+     "patch_offset": 474607616
+    },
+    {
+     "name": "blk.40.hc_ffn_norm.weight",
+     "offset": 15526927648,
+     "length": 32768,
+     "patch_offset": 475805696
+    },
+    {
+     "name": "blk.40.hc_ffn_up.weight",
+     "offset": 15526960416,
+     "length": 1179648,
+     "patch_offset": 475838464
+    },
+    {
+     "name": "blk.40.indexer.k_norm.weight",
+     "offset": 15528140064,
+     "length": 512,
+     "patch_offset": 477018112
+    },
+    {
+     "name": "blk.40.indexer.k_proj.weight",
+     "offset": 15528140576,
+     "length": 524288,
+     "patch_offset": 477018624
+    },
+    {
+     "name": "blk.40.indexer.q_norm.weight",
+     "offset": 15528664864,
+     "length": 512,
+     "patch_offset": 477542912
+    },
+    {
+     "name": "blk.40.indexer.q_proj.weight",
+     "offset": 15528665376,
+     "length": 2097152,
+     "patch_offset": 477543424
+    },
+    {
+     "name": "blk.40.nextn.eh_proj.weight",
+     "offset": 15530762528,
+     "length": 4718592,
+     "patch_offset": 479640576
+    },
+    {
+     "name": "blk.40.nextn.enorm.weight",
+     "offset": 15535481120,
+     "length": 8192,
+     "patch_offset": 484359168
+    },
+    {
+     "name": "blk.40.nextn.hc_head_down.weight",
+     "offset": 15535489312,
+     "length": 1179648,
+     "patch_offset": 484367360
+    },
+    {
+     "name": "blk.40.nextn.hc_head_norm.weight",
+     "offset": 15536668960,
+     "length": 32768,
+     "patch_offset": 485547008
+    },
+    {
+     "name": "blk.40.nextn.hc_head_up.weight",
+     "offset": 15536701728,
+     "length": 1179648,
+     "patch_offset": 485579776
+    },
+    {
+     "name": "blk.40.nextn.hnorm.weight",
+     "offset": 15537881376,
+     "length": 32768,
+     "patch_offset": 486759424
+    }
+   ]
+  },
+  {
+   "file": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+   "size": 16613949728,
+   "old_sha256": "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e",
+   "new_sha256": "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6",
+   "tensors": [
+    {
+     "name": "blk.40.attn_k.weight",
+     "offset": 16127157536,
+     "length": 589824,
+     "patch_offset": 0
+    },
+    {
+     "name": "blk.40.attn_k_norm.weight",
+     "offset": 16127747360,
+     "length": 1024,
+     "patch_offset": 589824
+    },
+    {
+     "name": "blk.40.attn_output.weight",
+     "offset": 16127748384,
+     "length": 4718592,
+     "patch_offset": 590848
+    },
+    {
+     "name": "blk.40.attn_q.weight",
+     "offset": 16132466976,
+     "length": 9437184,
+     "patch_offset": 5309440
+    },
+    {
+     "name": "blk.40.attn_q_norm.weight",
+     "offset": 16141904160,
+     "length": 1024,
+     "patch_offset": 14746624
+    },
+    {
+     "name": "blk.40.attn_v.weight",
+     "offset": 16141905184,
+     "length": 589824,
+     "patch_offset": 14747648
+    },
+    {
+     "name": "blk.40.ffn_down_exps.weight",
+     "offset": 16142495008,
+     "length": 150994944,
+     "patch_offset": 15337472
+    },
+    {
+     "name": "blk.40.ffn_down_shexp.weight",
+     "offset": 16293489952,
+     "length": 589824,
+     "patch_offset": 166332416
+    },
+    {
+     "name": "blk.40.ffn_gate_exps.weight",
+     "offset": 16294079776,
+     "length": 150994944,
+     "patch_offset": 166922240
+    },
+    {
+     "name": "blk.40.ffn_gate_inp.weight",
+     "offset": 16445074720,
+     "length": 2097152,
+     "patch_offset": 317917184
+    },
+    {
+     "name": "blk.40.ffn_gate_inp_shexp.weight",
+     "offset": 16447171872,
+     "length": 8192,
+     "patch_offset": 320014336
+    },
+    {
+     "name": "blk.40.ffn_gate_shexp.weight",
+     "offset": 16447180064,
+     "length": 589824,
+     "patch_offset": 320022528
+    },
+    {
+     "name": "blk.40.ffn_up_exps.weight",
+     "offset": 16447769888,
+     "length": 150994944,
+     "patch_offset": 320612352
+    },
+    {
+     "name": "blk.40.ffn_up_shexp.weight",
+     "offset": 16598764832,
+     "length": 589824,
+     "patch_offset": 471607296
+    },
+    {
+     "name": "blk.40.hc_attn_down_inject.weight",
+     "offset": 16599354656,
+     "length": 1198080,
+     "patch_offset": 472197120
+    },
+    {
+     "name": "blk.40.hc_attn_norm.weight",
+     "offset": 16600552736,
+     "length": 32768,
+     "patch_offset": 473395200
+    },
+    {
+     "name": "blk.40.hc_attn_up.weight",
+     "offset": 16600585504,
+     "length": 1179648,
+     "patch_offset": 473427968
+    },
+    {
+     "name": "blk.40.hc_ffn_down_inject.weight",
+     "offset": 16601765152,
+     "length": 1198080,
+     "patch_offset": 474607616
+    },
+    {
+     "name": "blk.40.hc_ffn_norm.weight",
+     "offset": 16602963232,
+     "length": 32768,
+     "patch_offset": 475805696
+    },
+    {
+     "name": "blk.40.hc_ffn_up.weight",
+     "offset": 16602996000,
+     "length": 1179648,
+     "patch_offset": 475838464
+    },
+    {
+     "name": "blk.40.indexer.k_norm.weight",
+     "offset": 16604175648,
+     "length": 512,
+     "patch_offset": 477018112
+    },
+    {
+     "name": "blk.40.indexer.k_proj.weight",
+     "offset": 16604176160,
+     "length": 524288,
+     "patch_offset": 477018624
+    },
+    {
+     "name": "blk.40.indexer.q_norm.weight",
+     "offset": 16604700448,
+     "length": 512,
+     "patch_offset": 477542912
+    },
+    {
+     "name": "blk.40.indexer.q_proj.weight",
+     "offset": 16604700960,
+     "length": 2097152,
+     "patch_offset": 477543424
+    },
+    {
+     "name": "blk.40.nextn.eh_proj.weight",
+     "offset": 16606798112,
+     "length": 4718592,
+     "patch_offset": 479640576
+    },
+    {
+     "name": "blk.40.nextn.enorm.weight",
+     "offset": 16611516704,
+     "length": 8192,
+     "patch_offset": 484359168
+    },
+    {
+     "name": "blk.40.nextn.hc_head_down.weight",
+     "offset": 16611524896,
+     "length": 1179648,
+     "patch_offset": 484367360
+    },
+    {
+     "name": "blk.40.nextn.hc_head_norm.weight",
+     "offset": 16612704544,
+     "length": 32768,
+     "patch_offset": 485547008
+    },
+    {
+     "name": "blk.40.nextn.hc_head_up.weight",
+     "offset": 16612737312,
+     "length": 1179648,
+     "patch_offset": 485579776
+    },
+    {
+     "name": "blk.40.nextn.hnorm.weight",
+     "offset": 16613916960,
+     "length": 32768,
+     "patch_offset": 486759424
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,71 @@
+{
+  "pulled_at_epoch": 1797216989,
+  "datasets": [
+    {
+      "name": "wikitext2_test",
+      "file": "benchmarks/datasets/wikitext2_test.txt",
+      "source": "https://datasets-server.huggingface.co/rows?dataset=Salesforce%2Fwikitext&config=wikitext-2-raw-v1&split=test",
+      "bytes": 316240,
+      "lines": 1680,
+      "sha256": "1bd6921d23b554f7e5498f5697b53f013416b349d499e11d49e7701c298abefa"
+    },
+    {
+      "name": "openai_humaneval",
+      "file": "benchmarks/datasets/humaneval.jsonl",
+      "source": "https://github.com/openai/human-eval/raw/master/data/HumanEval.jsonl.gz",
+      "bytes": 214438,
+      "items": 164,
+      "sha256": "1d49078ba3e2b196b9344535bef34a43021f038fad9561d6ee7c53450609a6a2"
+    },
+    {
+      "name": "google_mbpp_sanitized",
+      "file": "benchmarks/datasets/mbpp_sanitized.jsonl",
+      "source": "https://raw.githubusercontent.com/google-research/google-research/master/mbpp/sanitized-mbpp.json",
+      "bytes": 254614,
+      "items": 427,
+      "sha256": "7a76be064e2b9ca27ccb80896caadb253ff911343acc61eb4870968e2ec88350"
+    },
+    {
+      "name": "lmsys_mt_bench",
+      "file": "benchmarks/datasets/mt_bench_questions.jsonl",
+      "source": "https://raw.githubusercontent.com/lm-sys/FastChat/main/fastchat/llm_judge/data/mt_bench/question.jsonl",
+      "bytes": 48929,
+      "items": 80,
+      "categories": {
+        "writing": 10,
+        "roleplay": 10,
+        "reasoning": 10,
+        "math": 10,
+        "coding": 10,
+        "extraction": 10,
+        "stem": 10,
+        "humanities": 10
+      },
+      "sha256": "119565adbab82227089cefdb44c8d7e2cf04dc0a0ec233634c82e7d4e2a944f7"
+    },
+    {
+      "name": "openai_gsm8k_100",
+      "file": "benchmarks/datasets/gsm8k_test_100.jsonl",
+      "source": "https://datasets-server.huggingface.co/rows?dataset=openai%2Fgsm8k&config=main&split=test&offset=0&length=100",
+      "bytes": 59249,
+      "items": 100,
+      "sha256": "c6fd27baf955b8795f678a6d5b59b412eb0eac9cea020ad4a7b3819efd111bf4"
+    },
+    {
+      "name": "niah_sparse_qsa_3k_4k",
+      "file": "benchmarks/datasets/niah_sparse_qsa.json",
+      "source": "Generated from pulled WikiText-2 test corpus (>2,048-tok QSA Lightning Indexer stress)",
+      "bytes": 42917,
+      "items": 3,
+      "sha256": "d589d88a2893fb2fe13716e75ce16f4133d9389cd8fbb2040f5dc273a1769326"
+    },
+    {
+      "name": "vi_systems_bench",
+      "file": "benchmarks/datasets/vi_systems_bench.jsonl",
+      "source": "Vietnamese + Systems Rust/Metal/Math benchmark for 49K Shortlist & 20.5B PLE",
+      "bytes": 1034,
+      "items": 4,
+      "sha256": "b8485791fc56e97b04ea1c1697d1198f2fd6a263dce79390b8ec1171b3efc047"
+    }
+  ]
+}
