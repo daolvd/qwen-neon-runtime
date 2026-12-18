@@ -421,6 +421,8 @@
         <span>Budget <b class="text-warning" id="hdr-budget">--</b></span>
         <span class="text-body-tertiary">|</span>
         <span>Swap <b id="hdr-swap">--</b></span>
+        <span class="text-body-tertiary">|</span>
+        <span>CB <b class="text-secondary" id="hdr-cb">0/8</b></span>
       </div>
       <button class="btn btn-outline-secondary btn-sm mono" id="btn-lang" onclick="toggleLang()" title="Tiếng Việt / English">VI</button>
       <button class="btn btn-outline-secondary btn-sm" id="btn-theme" onclick="toggleTheme()" title="Dark / Light">
@@ -606,6 +608,7 @@
         <span class="hud-chip mono"><i class="bi bi-memory text-primary"></i>RAM <b id="hud-ram">-- GiB</b></span>
         <span class="hud-chip mono"><i class="bi bi-layers text-warning"></i>Ctx <b id="hud-ctx">0 / 128K</b></span>
         <span class="hud-chip mono d-none d-sm-inline-flex"><i class="bi bi-cpu text-info"></i><b id="hud-mode">Auto 8→6 · LOW · EXACT</b></span>
+        <span class="hud-chip mono" id="hud-cb-chip" title="Continuous Batching active sequences / max slots"><i class="bi bi-layers-half text-success"></i>CB <b id="hud-cb">0/8</b></span>
         <span class="hud-chip mono d-none" id="hud-queue-chip"><i class="bi bi-collection text-warning"></i>Queue <b id="hud-queue">0</b></span>
       </div>
 
@@ -1381,6 +1384,7 @@ let curLang = 'vi';
 let curTheme = 'dark';
 let curView = 'chat';
 let isGenerating = false;
+let isStreamingTokens = false;
 let activeAbortCtrl = null;
 let oaiAbortCtrl = null;
 let hasChatTurn = false;
@@ -2179,8 +2183,28 @@ function updateXray(d) {
 /* Status Polling */
 let didSyncDefaultTopK = false;
 
+function updateCbBadge(active, maxSlots) {
+  const act = Math.max(0, active || 0);
+  const mx = Math.max(1, maxSlots || 8);
+  const txt = act >= 2 ? `${act}/${mx} LIVE` : `${act}/${mx}`;
+  const hdr = document.getElementById('hdr-cb');
+  const hud = document.getElementById('hud-cb');
+  const chip = document.getElementById('hud-cb-chip');
+  if (hdr) {
+    hdr.textContent = txt;
+    hdr.className = act >= 2 ? 'text-success' : (act === 1 ? 'text-info' : 'text-secondary');
+  }
+  if (hud) {
+    hud.textContent = txt;
+    hud.className = act >= 2 ? 'text-success' : (act === 1 ? 'text-info' : '');
+  }
+  if (chip) {
+    chip.classList.toggle('border-success', act >= 2);
+  }
+}
+
 async function pollStatus() {
-  if (isGenerating) return;
+  if (isStreamingTokens) return;
   try {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 2500);
@@ -2261,6 +2285,9 @@ async function pollStatus() {
     document.getElementById('hud-ctx').textContent = `${d.ctx_tokens.toLocaleString()} / ${Math.round(maxSeqCap / 1024)}K`;
     const qChip = document.getElementById('hud-queue-chip');
     const qEl = document.getElementById('hud-queue');
+    if (typeof d.cb_max_slots === 'number') {
+      updateCbBadge(d.cb_active_slots || 0, d.cb_max_slots);
+    }
     if (qChip && qEl && typeof d.queue_depth === 'number') {
       const busyCnt = (d.busy ? 1 : 0) + d.queue_depth;
       if (busyCnt > 0) {
@@ -2548,6 +2575,7 @@ async function runQuery(niahCfg = null) {
             : `Waiting in inference queue (position #${d.position} / ${d.queue_depth})...`;
           activeTurn.elMeta.textContent = `Queued #${d.position}`;
         } else if (curEvent === 'vision_start') {
+          isStreamingTokens = true;
           statusTag.className = 'badge text-bg-info mono';
           statusTag.textContent = `VISION ${(d.mode || 'hybrid').toUpperCase()}...`;
           activeTurn.elMeta.textContent = `Vision ${(d.mode || 'hybrid').toUpperCase()} (${d.num_images} img)...`;
@@ -2567,6 +2595,7 @@ async function runQuery(niahCfg = null) {
           }
           document.getElementById('pf-bar-lbl').textContent = `Vision xong (${d.total_ms.toFixed(0)}ms) → Prefill trên Metal GPU...`;
         } else if (curEvent === 'query_start') {
+          isStreamingTokens = true;
           askRamBaseline = d.ask_phys_gib;
           sysTotalGib = d.sys_total_gib || sysTotalGib;
           document.getElementById('m-ask-ram').innerHTML = d.ask_phys_gib.toFixed(3) + ' <span class="fs-6 fw-normal">GiB</span>';
@@ -2705,7 +2734,13 @@ async function runQuery(niahCfg = null) {
           document.getElementById('m-markov').textContent = d.markov;
           document.getElementById('m-nvme-tok').textContent = d.nvme_per_tok.toFixed(2) + ' MiB/t';
 
-          activeTurn.elMeta.textContent = `${d.tokens} tok · ${d.overall_tps.toFixed(1)} tok/s`;
+          const cbTag = (typeof d.cb_active_slots === 'number' && d.cb_active_slots >= 2)
+            ? ` · CB ${d.cb_active_slots}/${d.cb_max_slots || 8}`
+            : '';
+          if (typeof d.cb_active_slots === 'number') {
+            updateCbBadge(d.cb_active_slots, d.cb_max_slots || 8);
+          }
+          activeTurn.elMeta.textContent = `${d.tokens} tok · ${d.overall_tps.toFixed(1)} tok/s${cbTag}`;
           if (typeof d.active_top_k === 'number' && typeof d.base_top_k === 'number') {
             const pmTag = prefillMode === 'ultra' ? 'ULTRA' : (prefillMode === 'turbo' ? 'ADAPTIVE' : 'EXACT');
             const hudModeEl = document.getElementById('hud-mode');
@@ -2777,8 +2812,11 @@ async function runQuery(niahCfg = null) {
           } else if (d.topk_escalations > 0 || uCnt > 0) {
             autoTag = ` · Auto ${stepTag} (${d.topk_escalations}×/${d.topk_escalated_tokens}t · U:${uCnt}×/${uToks}t${d.topk_sticky ? ' · STICKY' : ''})`;
           }
+          const cbDoneTag = (typeof d.cb_peak_slots === 'number' && d.cb_peak_slots >= 2)
+            ? ` · CB ${d.cb_peak_slots}×`
+            : '';
           activeTurn.elFoot.textContent =
-            `${d.tokens} tok · Decode ${d.overall_tps.toFixed(1)} tok/s (Warm ${d.warm_tps.toFixed(1)}) · Prefill ${d.prefill_tps.toFixed(1)} tok/s (${d.ttft_ms.toFixed(0)}ms) · RAM ${d.end_phys_gib.toFixed(3)} GiB (${sgn}${d.delta_ram_mib.toFixed(1)} MiB) · Hit ${d.hit_rate.toFixed(1)}%${autoTag}`;
+            `${d.tokens} tok · Decode ${d.overall_tps.toFixed(1)} tok/s (Warm ${d.warm_tps.toFixed(1)}) · Prefill ${d.prefill_tps.toFixed(1)} tok/s (${d.ttft_ms.toFixed(0)}ms) · RAM ${d.end_phys_gib.toFixed(3)} GiB (${sgn}${d.delta_ram_mib.toFixed(1)} MiB) · Hit ${d.hit_rate.toFixed(1)}%${autoTag}${cbDoneTag}`;
           if (d.topk_downshift_mode && activeTurn.elTopKBadge) {
             activeTurn.elTopKBadge.className = 'badge text-bg-success-subtle border border-success-subtle text-success-emphasis mono';
             activeTurn.elTopKBadge.textContent = `Auto 8→6 (${dsCnt}× · ${dsToks}t)`;
@@ -2828,6 +2866,7 @@ async function runQuery(niahCfg = null) {
     stopPrefillTicker();
     pfBox.classList.add('d-none');
     isGenerating = false;
+    isStreamingTokens = false;
     activeAbortCtrl = null;
     document.getElementById('live-dot').className = 'live-dot';
     document.getElementById('btn-run').classList.remove('d-none');

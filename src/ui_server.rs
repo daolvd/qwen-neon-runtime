@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::io_cache::KV_PAGE_TOKENS;
 use crate::json::{json_escape, parse_json, JsonVal};
 use crate::memory_budget::{RamBudgetSpec, RamOverrides};
+use crate::metal_backend::MacOsMemorySnapshot;
 use crate::neural_rag::{run_stage1_rag, RagConfig, RagMode};
 use crate::openai_tools::{
     append_assistant_tool_calls_tokens, append_qwen4_tools_and_format_tokens,
@@ -532,13 +533,17 @@ fn build_niah_prompt_exact_tokens(
     (ids, needle_token_pos)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_stream_generate(
-    stream: &mut TcpStream,
+    mut stream: TcpStream,
     engine: &mut Qwen4RealEngine,
     meta: &ServerMeta,
+    live: &LiveServerState,
     req: StreamQueryReq,
     sse_headers_sent: bool,
-) -> io::Result<()> {
+    queue_wait_ms: f64,
+    cb_promote: Option<(&InferenceQueue<InferenceJobPayload>, usize)>,
+) -> io::Result<Option<CbActiveReq>> {
     if !sse_headers_sent {
         let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n";
         stream.write_all(sse_hdr.as_bytes())?;
@@ -547,15 +552,15 @@ fn handle_stream_generate(
 
     if let Some(ref err) = req.image_decode_err {
         let _ = write_sse_event(
-            stream,
+            &mut stream,
             "error",
             &format!("{{\"message\":\"{}\"}}", json_escape(err)),
         );
-        return Ok(());
+        return Ok(None);
     }
 
     // 0) Evaluate macOS Swap-Pressure Watchdog at quiescent GPU boundary before prefill!
-    let _ = engine.poll_swap_watchdog();
+    let wd_stats = engine.poll_swap_watchdog();
 
     // 1) Snapshot EXACT RAM AT THE MOMENT OF QUERYING (`ở thời điểm hỏi`)!
     let mem_at_ask = engine.metal.memory_snapshot();
@@ -584,7 +589,7 @@ fn handle_stream_generate(
     let mut mm_prompt: Option<MultimodalPrompt> = None;
     if req.niah_tokens == 0 && !req.images.is_empty() {
         write_sse_event(
-            stream,
+            &mut stream,
             "vision_start",
             &format!(
                 "{{\"mode\":\"{}\",\"num_images\":{}}}",
@@ -612,14 +617,14 @@ fn handle_stream_generate(
             Ok(v) => v,
             Err(e) => {
                 let _ = write_sse_event(
-                    stream,
+                    &mut stream,
                     "error",
                     &format!(
                         "{{\"message\":\"Vision error: {}\"}}",
                         json_escape(&e.to_string())
                     ),
                 );
-                return Ok(());
+                return Ok(None);
             }
         };
         let mem_vis = engine.metal.memory_snapshot();
@@ -633,7 +638,7 @@ fn handle_stream_generate(
         let ocr_preview: String = ocr_block.chars().take(6000).collect();
 
         write_sse_event(
-            stream,
+            &mut stream,
             "vision_done",
             &format!(
                 "{{\"mode\":\"{}\",\"streaming\":{},\"num_images\":{},\"vis_tokens\":{},\"ocr_lines\":{},\"ocr_chars\":{},\"ocr_ms\":{:.1},\"vit_ms\":{:.1},\"total_ms\":{:.1},\"peak_metal_mib\":{:.1},\"retained_metal_mib\":{:.1},\"ocr_preview\":\"{}\"}}",
@@ -698,7 +703,7 @@ fn handle_stream_generate(
                 }
             }
             let _ = write_sse_event(
-                stream,
+                &mut stream,
                 "rag_done",
                 &format!(
                     "{{\"mode\":\"{}\",\"raw_tokens\":{},\"kept_tokens\":{},\"compression\":{:.2},\"stage0_ms\":{:.1},\"stage1_neural_ms\":{:.1},\"total_ms\":{:.1},\"peak_metal_mib\":{:.1},\"retained_metal_bytes\":{}}}",
@@ -778,7 +783,7 @@ fn handle_stream_generate(
     let t_query_start = Instant::now();
     engine.prefill_mode = req.prefill_mode;
     write_sse_event(
-        stream,
+        &mut stream,
         "query_start",
         &format!(
             "{{\"prompt_tokens\":{},\"ctx_before\":{},\"kv_hot_cap\":{},\"max_seq\":{},\"ask_phys_gib\":{:.4},\"ask_rss_gib\":{:.4},\"ask_metal_gib\":{:.4},\"ask_sys_avail_gib\":{:.4},\"sys_total_gib\":{:.2},\"core_gib\":{:.3},\"exp_gib\":{:.3},\"ctx_gib\":{:.3},\"speculative\":{},\"top_k\":{},\"reasoning_effort\":\"{}\",\"prefill_mode\":\"{}\",\"niah_tokens\":{},\"niah_depth_pct\":{},\"niah_needle_pos\":{},\"niah_key\":\"{}\"}}",
@@ -853,7 +858,7 @@ fn handle_stream_generate(
                 ms.sys_avail_bytes as f64 / GIB,
                 ms.swap_used_bytes as f64 / GIB,
             );
-            if write_sse_event(stream, "prefill_progress", &prog_json).is_err() {
+            if write_sse_event(&mut stream, "prefill_progress", &prog_json).is_err() {
                 return false;
             }
         }
@@ -865,7 +870,7 @@ fn handle_stream_generate(
         engine.prefill_prompt_metal_with_progress(&prompt_ids, req.top_k, true, &mut progress_cb)
     };
     if aborted {
-        return Ok(());
+        return Ok(None);
     }
     let next_tok = engine.sample_slot_with_controls(
         last_slot,
@@ -932,7 +937,7 @@ fn handle_stream_generate(
     }
 
     write_sse_event(
-        stream,
+        &mut stream,
         "prefill_done",
         &format!(
             "{{\"ttft_ms\":{:.2},\"prefill_tps\":{:.2},\"prefill_phys_gib\":{:.4},\"prefill_rss_gib\":{:.4},\"gdsf_pop\":{},\"gdsf_cap\":{},\"first_delta\":\"{}\"}}",
@@ -945,13 +950,76 @@ fn handle_stream_generate(
             json_escape(&first_piece),
         ),
     )?;
+    live.update_status_snapshot(build_status_json(engine, meta), engine.committed_tokens.len());
 
     let mut cur_unverified_tok = next_tok;
     let mut last_mem = mem_prefill;
+    let rag_off = meta.rag_config.mode == RagMode::Off;
+    let cb_max_cfg = live.config().cb_max_slots;
 
     while generated.len() < effective_max_tokens
         && !Qwen4Tokenizer::is_stop_token(cur_unverified_tok)
     {
+        // Zero-Copy Mid-Generation Promotion to Continuous Batching when a 2nd CB-eligible request
+        // arrives (another Web UI tab OR an OpenAI `/v1/*` client)!
+        if let Some((q, cb_max_slots)) = cb_promote {
+            let kv_cap_toks = engine.kv_slab.hot_ram_pages * KV_PAGE_TOKENS;
+            if cb_max_slots >= 2
+                && mm_prompt.is_none()
+                && req.niah_tokens == 0
+                && rag_off
+                && engine.active_mm.is_none()
+                && engine.kv_slab.total_pages_evicted == 0
+                && !engine.committed_tokens.is_empty()
+                && engine.committed_tokens.len() + 32 <= kv_cap_toks.min(QSA_MAX_SEL_STRIDE)
+                && q.has_pending_matching(|p| is_cb_eligible_payload_for(p, rag_off))
+            {
+                let promoted_max_toks = effective_max_tokens.min(
+                    kv_cap_toks
+                        .min(QSA_MAX_SEL_STRIDE)
+                        .saturating_sub(engine.committed_tokens.len())
+                        .saturating_add(generated.len()),
+                );
+                return Ok(Some(CbActiveReq::from_promoted_ui(
+                    stream,
+                    req,
+                    queue_wait_ms,
+                    prompt_ids.len(),
+                    promoted_max_toks.max(generated.len()),
+                    rng_state,
+                    t_prefill,
+                    ttft_ms,
+                    prefill_tps,
+                    t_query_start,
+                    t_gen,
+                    ask_phys_bytes,
+                    peak_phys_bytes,
+                    warm_start_time,
+                    warm_start_toks,
+                    peak_window_tps,
+                    win_timer,
+                    win_tok_mark,
+                    instant_tps,
+                    verify_steps,
+                    drafted_total,
+                    accepted_drafts,
+                    hits_before,
+                    misses_before,
+                    preloads_before,
+                    bypasses_before,
+                    markov_before,
+                    nvme_before,
+                    last_mem,
+                    utf8_stream,
+                    topk_guard,
+                    generated,
+                    engine.ring_slot,
+                    engine.committed_tokens.clone(),
+                    cur_unverified_tok,
+                    wd_stats,
+                )));
+            }
+        }
         if generated.len() >= 32 && warm_start_time.is_none() {
             warm_start_time = Some(Instant::now());
             warm_start_toks = generated.len();
@@ -1174,7 +1242,7 @@ fn handle_stream_generate(
             let ple_mib = (engine.ple_engine.cached_rows() * 544) as f64 / MIB;
 
             let step_json = format!(
-                "{{\"delta\":\"{}\",\"tokens\":{},\"ttft_ms\":{:.2},\"gen_ms\":{:.2},\"total_ms\":{:.2},\"overall_tps\":{:.2},\"warm_tps\":{:.2},\"instant_tps\":{:.2},\"peak_tps\":{:.2},\"tpot_ms\":{:.2},\"ask_phys_gib\":{:.4},\"phys_gib\":{:.4},\"rss_gib\":{:.4},\"metal_gib\":{:.4},\"sys_avail_gib\":{:.4},\"peak_phys_gib\":{:.4},\"delta_ram_mib\":{:.2},\"ple_mib\":{:.2},\"ctx_tokens\":{},\"verify_passes\":{},\"fused_passes\":{},\"replays\":{},\"fast_49k\":{},\"acc_pct\":{:.1},\"avg_tok_pass\":{:.2},\"tree_b\":{},\"hit_rate\":{:.2},\"sync_misses\":{},\"async_preloads\":{},\"gdsf_pop\":{},\"gdsf_cap\":{},\"bypasses\":{},\"markov\":{},\"nvme_mib\":{:.2},\"nvme_per_tok\":{:.2},\"x_trunk\":{:.2},\"x_lm\":{:.2},\"x_nvme\":{:.2},\"x_ple\":{:.2},\"x_mtp\":{:.2},\"x_commit\":{:.3},\"active_top_k\":{},\"base_top_k\":{},\"floor_top_k\":{},\"topk_escalated\":{},\"topk_sticky\":{},\"topk_escalations\":{},\"topk_escalated_tokens\":{},\"topk_u_boosted\":{},\"topk_u_boosts\":{},\"topk_u_tokens\":{},\"topk_downshift_mode\":{},\"topk_downshifted\":{},\"topk_downshifts\":{},\"topk_downshifted_tokens\":{},\"topk_reason\":\"{}\"}}",
+                "{{\"delta\":\"{}\",\"tokens\":{},\"ttft_ms\":{:.2},\"gen_ms\":{:.2},\"total_ms\":{:.2},\"overall_tps\":{:.2},\"warm_tps\":{:.2},\"instant_tps\":{:.2},\"peak_tps\":{:.2},\"tpot_ms\":{:.2},\"ask_phys_gib\":{:.4},\"phys_gib\":{:.4},\"rss_gib\":{:.4},\"metal_gib\":{:.4},\"sys_avail_gib\":{:.4},\"peak_phys_gib\":{:.4},\"delta_ram_mib\":{:.2},\"ple_mib\":{:.2},\"ctx_tokens\":{},\"verify_passes\":{},\"fused_passes\":{},\"replays\":{},\"fast_49k\":{},\"acc_pct\":{:.1},\"avg_tok_pass\":{:.2},\"tree_b\":{},\"hit_rate\":{:.2},\"sync_misses\":{},\"async_preloads\":{},\"gdsf_pop\":{},\"gdsf_cap\":{},\"bypasses\":{},\"markov\":{},\"nvme_mib\":{:.2},\"nvme_per_tok\":{:.2},\"x_trunk\":{:.2},\"x_lm\":{:.2},\"x_nvme\":{:.2},\"x_ple\":{:.2},\"x_mtp\":{:.2},\"x_commit\":{:.3},\"active_top_k\":{},\"base_top_k\":{},\"floor_top_k\":{},\"topk_escalated\":{},\"topk_sticky\":{},\"topk_escalations\":{},\"topk_escalated_tokens\":{},\"topk_u_boosted\":{},\"topk_u_boosts\":{},\"topk_u_tokens\":{},\"topk_downshift_mode\":{},\"topk_downshifted\":{},\"topk_downshifts\":{},\"topk_downshifted_tokens\":{},\"topk_reason\":\"{}\",\"cb_active_slots\":0,\"cb_max_slots\":{}}}",
                 json_escape(&step_delta),
                 gen_toks,
                 ttft_ms,
@@ -1231,9 +1299,16 @@ fn handle_stream_generate(
                 topk_guard.downshift_count(),
                 topk_guard.downshifted_tokens(),
                 topk_guard.last_reason().map(|r| r.tag()).unwrap_or(""),
+                cb_max_cfg,
             );
-            if write_sse_event(stream, "step", &step_json).is_err() {
-                return Ok(());
+            if write_sse_event(&mut stream, "step", &step_json).is_err() {
+                return Ok(None);
+            }
+            if verify_steps % 8 == 1 {
+                live.update_status_snapshot(
+                    build_status_json(engine, meta),
+                    engine.committed_tokens.len(),
+                );
             }
 
             if emit_stop {
@@ -1284,7 +1359,7 @@ fn handle_stream_generate(
         let ple_mib = (engine.ple_engine.cached_rows() * 544) as f64 / MIB;
 
         let step_json = format!(
-            "{{\"delta\":\"{}\",\"tokens\":{},\"ttft_ms\":{:.2},\"gen_ms\":{:.2},\"total_ms\":{:.2},\"overall_tps\":{:.2},\"warm_tps\":{:.2},\"instant_tps\":{:.2},\"peak_tps\":{:.2},\"tpot_ms\":{:.2},\"ask_phys_gib\":{:.4},\"phys_gib\":{:.4},\"rss_gib\":{:.4},\"metal_gib\":{:.4},\"sys_avail_gib\":{:.4},\"peak_phys_gib\":{:.4},\"delta_ram_mib\":{:.2},\"ple_mib\":{:.2},\"ctx_tokens\":{},\"verify_passes\":{},\"fused_passes\":{},\"replays\":{},\"fast_49k\":{},\"acc_pct\":0.0,\"avg_tok_pass\":1.00,\"tree_b\":0,\"hit_rate\":{:.2},\"sync_misses\":{},\"async_preloads\":{},\"gdsf_pop\":{},\"gdsf_cap\":{},\"bypasses\":{},\"markov\":{},\"nvme_mib\":{:.2},\"nvme_per_tok\":{:.2},\"x_trunk\":{:.2},\"x_lm\":{:.2},\"x_nvme\":{:.2},\"x_ple\":{:.2},\"x_mtp\":0.00,\"x_commit\":{:.3},\"active_top_k\":{},\"base_top_k\":{},\"floor_top_k\":{},\"topk_escalated\":{},\"topk_sticky\":{},\"topk_escalations\":{},\"topk_escalated_tokens\":{},\"topk_u_boosted\":{},\"topk_u_boosts\":{},\"topk_u_tokens\":{},\"topk_downshift_mode\":{},\"topk_downshifted\":{},\"topk_downshifts\":{},\"topk_downshifted_tokens\":{},\"topk_reason\":\"{}\"}}",
+            "{{\"delta\":\"{}\",\"tokens\":{},\"ttft_ms\":{:.2},\"gen_ms\":{:.2},\"total_ms\":{:.2},\"overall_tps\":{:.2},\"warm_tps\":{:.2},\"instant_tps\":{:.2},\"peak_tps\":{:.2},\"tpot_ms\":{:.2},\"ask_phys_gib\":{:.4},\"phys_gib\":{:.4},\"rss_gib\":{:.4},\"metal_gib\":{:.4},\"sys_avail_gib\":{:.4},\"peak_phys_gib\":{:.4},\"delta_ram_mib\":{:.2},\"ple_mib\":{:.2},\"ctx_tokens\":{},\"verify_passes\":{},\"fused_passes\":{},\"replays\":{},\"fast_49k\":{},\"acc_pct\":0.0,\"avg_tok_pass\":1.00,\"tree_b\":0,\"hit_rate\":{:.2},\"sync_misses\":{},\"async_preloads\":{},\"gdsf_pop\":{},\"gdsf_cap\":{},\"bypasses\":{},\"markov\":{},\"nvme_mib\":{:.2},\"nvme_per_tok\":{:.2},\"x_trunk\":{:.2},\"x_lm\":{:.2},\"x_nvme\":{:.2},\"x_ple\":{:.2},\"x_mtp\":0.00,\"x_commit\":{:.3},\"active_top_k\":{},\"base_top_k\":{},\"floor_top_k\":{},\"topk_escalated\":{},\"topk_sticky\":{},\"topk_escalations\":{},\"topk_escalated_tokens\":{},\"topk_u_boosted\":{},\"topk_u_boosts\":{},\"topk_u_tokens\":{},\"topk_downshift_mode\":{},\"topk_downshifted\":{},\"topk_downshifts\":{},\"topk_downshifted_tokens\":{},\"topk_reason\":\"{}\",\"cb_active_slots\":0,\"cb_max_slots\":{}}}",
             json_escape(&step_delta),
             gen_toks,
             ttft_ms,
@@ -1337,9 +1412,16 @@ fn handle_stream_generate(
             topk_guard.downshift_count(),
             topk_guard.downshifted_tokens(),
             topk_guard.last_reason().map(|r| r.tag()).unwrap_or(""),
+            cb_max_cfg,
         );
-        if write_sse_event(stream, "step", &step_json).is_err() {
-            return Ok(());
+        if write_sse_event(&mut stream, "step", &step_json).is_err() {
+            return Ok(None);
+        }
+        if verify_steps % 8 == 1 {
+            live.update_status_snapshot(
+                build_status_json(engine, meta),
+                engine.committed_tokens.len(),
+            );
         }
     }
 
@@ -1436,8 +1518,8 @@ fn handle_stream_generate(
             topk_guard.downshifted_tokens(),
         );
     }
-    let _ = write_sse_event(stream, "done", &done_json);
-    Ok(())
+    let _ = write_sse_event(&mut stream, "done", &done_json);
+    Ok(None)
 }
 
 fn log_topk_escalation(scope: &str, ev: EscalationEvent) {
@@ -2266,6 +2348,7 @@ fn run_openai_generation(
     {
         // Zero-Copy Mid-Generation Promotion to Continuous Batching when a 2nd CB-eligible request arrives!
         if let Some((q, cb_max_slots)) = cb_promote {
+            let rag_off = meta.rag_config.mode == RagMode::Off;
             let kv_cap_toks = engine.kv_slab.hot_ram_pages * KV_PAGE_TOKENS;
             if cb_max_slots >= 2
                 && mm_prompt.is_none()
@@ -2273,7 +2356,7 @@ fn run_openai_generation(
                 && engine.kv_slab.total_pages_evicted == 0
                 && !engine.committed_tokens.is_empty()
                 && engine.committed_tokens.len() + 32 <= kv_cap_toks.min(QSA_MAX_SEL_STRIDE)
-                && q.has_pending_matching(is_cb_eligible_payload)
+                && q.has_pending_matching(|p| is_cb_eligible_payload_for(p, rag_off))
             {
                 let promoted_max_toks = effective_max_tokens.min(
                     kv_cap_toks
@@ -2281,20 +2364,20 @@ fn run_openai_generation(
                         .saturating_sub(engine.committed_tokens.len())
                         .saturating_add(generated.len()),
                 );
-                return Ok(Some(CbActiveReq {
+                return Ok(Some(CbActiveReq::from_promoted_openai(
                     stream,
-                    role_chunk_sent: params.stream && params.is_chat,
+                    params.stream && params.is_chat,
                     req_id,
                     created,
                     params,
                     queue_wait_ms,
                     total_prompt_tokens,
-                    prompt_delta_tokens: delta_prompt_ids.len(),
-                    effective_max_tokens: promoted_max_toks.max(generated.len()),
+                    delta_prompt_ids.len(),
+                    promoted_max_toks.max(generated.len()),
                     rng_state,
-                    t_prefill_start: t_prefill,
+                    t_prefill,
                     prompt_ms,
-                    t_gen_start: Some(t_gen),
+                    t_gen,
                     utf8_stream,
                     splitter,
                     tool_parser,
@@ -2302,20 +2385,14 @@ fn run_openai_generation(
                     generated,
                     full_reasoning,
                     full_content,
-                    stopped_by_eos: false,
-                    client_disconnected: false,
-                    ring_slot: engine.ring_slot,
-                    owned_pages: Vec::new(),
-                    seq_tokens: engine.committed_tokens.clone(),
-                    pending_prompt: Vec::new(),
-                    pending_prompt_offset: 0,
-                    next_decode_tok: Some(cur_unverified_tok),
-                    batch_peak_slots: 1,
+                    engine.ring_slot,
+                    engine.committed_tokens.clone(),
+                    cur_unverified_tok,
                     prefix_cache_source,
                     prefix_cached_tokens,
                     prefix_restore_ms,
                     wd_stats,
-                }));
+                )));
             }
         }
         let prev_gen_len = generated.len();
@@ -2833,13 +2910,81 @@ fn handle_openai_completions(
     .flatten()
 }
 
-/// Active per-sequence request state inside Zero-Extra-RAM Continuous Batching (`B = 1..=8`).
-struct CbActiveReq {
-    stream: TcpStream,
+struct CbOpenAiProto {
     role_chunk_sent: bool,
     req_id: String,
     created: u64,
     params: OpenAiGenParams,
+    splitter: OpenAiDeltaSplitter,
+    tool_parser: OpenAiToolCallStreamParser,
+    full_reasoning: String,
+    full_content: String,
+}
+
+struct CbUiWebProto {
+    reasoning_effort: String,
+    prefill_mode: PrefillMode,
+    temperature: f32,
+    rep_penalty: f32,
+    ask_phys_bytes: u64,
+    peak_phys_bytes: u64,
+    t_query_start: Instant,
+    ttft_ms: f64,
+    prefill_tps: f64,
+    warm_start_time: Option<Instant>,
+    warm_start_toks: usize,
+    peak_window_tps: f64,
+    win_timer: Instant,
+    win_tok_mark: usize,
+    instant_tps: f64,
+    verify_steps: usize,
+    drafted_total: usize,
+    accepted_drafts: usize,
+    hits_before: u64,
+    misses_before: u64,
+    preloads_before: u64,
+    bypasses_before: u64,
+    markov_before: u64,
+    nvme_before: u64,
+    prof_trunk_before: f64,
+    prof_lm_before: f64,
+    prof_nvme_before: f64,
+    prof_ple_before: f64,
+    prof_mtp_before: f64,
+    prof_commit_before: f64,
+    stat_fused_before: usize,
+    stat_replays_before: usize,
+    stat_tree_alt_before: usize,
+    stat_fast49k_before: usize,
+    last_mem: MacOsMemorySnapshot,
+}
+
+enum CbClientProto {
+    OpenAi(Box<CbOpenAiProto>),
+    UiWeb(Box<CbUiWebProto>),
+}
+
+enum CbSeed {
+    OpenAi {
+        stream: TcpStream,
+        sse_sent: bool,
+        queue_wait_ms: f64,
+        prompt_ids: Vec<u32>,
+        params: OpenAiGenParams,
+    },
+    UiWeb {
+        stream: TcpStream,
+        sse_sent: bool,
+        queue_wait_ms: f64,
+        req: StreamQueryReq,
+        prompt_ids: Vec<u32>,
+    },
+}
+
+/// Active per-sequence request state inside Continuous Batching (`B = 1..=32`, both OpenAI `/v1/*` and Web UI `/api/stream`).
+struct CbActiveReq {
+    stream: TcpStream,
+    proto: CbClientProto,
     queue_wait_ms: f64,
     total_prompt_tokens: usize,
     prompt_delta_tokens: usize,
@@ -2849,12 +2994,8 @@ struct CbActiveReq {
     prompt_ms: f64,
     t_gen_start: Option<Instant>,
     utf8_stream: Utf8StreamDecoder,
-    splitter: OpenAiDeltaSplitter,
-    tool_parser: OpenAiToolCallStreamParser,
     topk_guard: RepetitionTopKEscalator,
     generated: Vec<u32>,
-    full_reasoning: String,
-    full_content: String,
     stopped_by_eos: bool,
     client_disconnected: bool,
     ring_slot: usize,
@@ -2871,7 +3012,182 @@ struct CbActiveReq {
 }
 
 impl CbActiveReq {
-    fn new_admitted(
+    #[allow(clippy::too_many_arguments)]
+    fn from_promoted_openai(
+        stream: TcpStream,
+        role_chunk_sent: bool,
+        req_id: String,
+        created: u64,
+        params: OpenAiGenParams,
+        queue_wait_ms: f64,
+        total_prompt_tokens: usize,
+        prompt_delta_tokens: usize,
+        effective_max_tokens: usize,
+        rng_state: u64,
+        t_prefill_start: Instant,
+        prompt_ms: f64,
+        t_gen_start: Instant,
+        utf8_stream: Utf8StreamDecoder,
+        splitter: OpenAiDeltaSplitter,
+        tool_parser: OpenAiToolCallStreamParser,
+        topk_guard: RepetitionTopKEscalator,
+        generated: Vec<u32>,
+        full_reasoning: String,
+        full_content: String,
+        ring_slot: usize,
+        seq_tokens: Vec<u32>,
+        cur_unverified_tok: u32,
+        prefix_cache_source: &'static str,
+        prefix_cached_tokens: usize,
+        prefix_restore_ms: f64,
+        wd_stats: SwapWatchdogStats,
+    ) -> Self {
+        Self {
+            stream,
+            proto: CbClientProto::OpenAi(Box::new(CbOpenAiProto {
+                role_chunk_sent,
+                req_id,
+                created,
+                params,
+                splitter,
+                tool_parser,
+                full_reasoning,
+                full_content,
+            })),
+            queue_wait_ms,
+            total_prompt_tokens,
+            prompt_delta_tokens,
+            effective_max_tokens,
+            rng_state,
+            t_prefill_start,
+            prompt_ms,
+            t_gen_start: Some(t_gen_start),
+            utf8_stream,
+            topk_guard,
+            generated,
+            stopped_by_eos: false,
+            client_disconnected: false,
+            ring_slot,
+            owned_pages: Vec::new(),
+            seq_tokens,
+            pending_prompt: Vec::new(),
+            pending_prompt_offset: 0,
+            next_decode_tok: Some(cur_unverified_tok),
+            batch_peak_slots: 1,
+            prefix_cache_source,
+            prefix_cached_tokens,
+            prefix_restore_ms,
+            wd_stats,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_promoted_ui(
+        stream: TcpStream,
+        req: StreamQueryReq,
+        queue_wait_ms: f64,
+        total_prompt_tokens: usize,
+        effective_max_tokens: usize,
+        rng_state: u64,
+        t_prefill_start: Instant,
+        ttft_ms: f64,
+        prefill_tps: f64,
+        t_query_start: Instant,
+        t_gen_start: Instant,
+        ask_phys_bytes: u64,
+        peak_phys_bytes: u64,
+        warm_start_time: Option<Instant>,
+        warm_start_toks: usize,
+        peak_window_tps: f64,
+        win_timer: Instant,
+        win_tok_mark: usize,
+        instant_tps: f64,
+        verify_steps: usize,
+        drafted_total: usize,
+        accepted_drafts: usize,
+        hits_before: u64,
+        misses_before: u64,
+        preloads_before: u64,
+        bypasses_before: u64,
+        markov_before: u64,
+        nvme_before: u64,
+        last_mem: MacOsMemorySnapshot,
+        utf8_stream: Utf8StreamDecoder,
+        topk_guard: RepetitionTopKEscalator,
+        generated: Vec<u32>,
+        ring_slot: usize,
+        seq_tokens: Vec<u32>,
+        cur_unverified_tok: u32,
+        wd_stats: SwapWatchdogStats,
+    ) -> Self {
+        Self {
+            stream,
+            proto: CbClientProto::UiWeb(Box::new(CbUiWebProto {
+                reasoning_effort: req.reasoning_effort,
+                prefill_mode: req.prefill_mode,
+                temperature: req.temperature,
+                rep_penalty: req.rep_penalty,
+                ask_phys_bytes,
+                peak_phys_bytes,
+                t_query_start,
+                ttft_ms,
+                prefill_tps,
+                warm_start_time,
+                warm_start_toks,
+                peak_window_tps,
+                win_timer,
+                win_tok_mark,
+                instant_tps,
+                verify_steps,
+                drafted_total,
+                accepted_drafts,
+                hits_before,
+                misses_before,
+                preloads_before,
+                bypasses_before,
+                markov_before,
+                nvme_before,
+                prof_trunk_before: 0.0,
+                prof_lm_before: 0.0,
+                prof_nvme_before: 0.0,
+                prof_ple_before: 0.0,
+                prof_mtp_before: 0.0,
+                prof_commit_before: 0.0,
+                stat_fused_before: 0,
+                stat_replays_before: 0,
+                stat_tree_alt_before: 0,
+                stat_fast49k_before: 0,
+                last_mem,
+            })),
+            queue_wait_ms,
+            total_prompt_tokens,
+            prompt_delta_tokens: total_prompt_tokens,
+            effective_max_tokens,
+            rng_state,
+            t_prefill_start,
+            prompt_ms: ttft_ms,
+            t_gen_start: Some(t_gen_start),
+            utf8_stream,
+            topk_guard,
+            generated,
+            stopped_by_eos: false,
+            client_disconnected: false,
+            ring_slot,
+            owned_pages: Vec::new(),
+            seq_tokens,
+            pending_prompt: Vec::new(),
+            pending_prompt_offset: 0,
+            next_decode_tok: Some(cur_unverified_tok),
+            batch_peak_slots: 1,
+            prefix_cache_source: "none",
+            prefix_cached_tokens: 0,
+            prefix_restore_ms: 0.0,
+            wd_stats,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_admitted_openai(
         mut stream: TcpStream,
         sse_headers_sent: bool,
         meta: &mut ServerMeta,
@@ -2915,8 +3231,11 @@ impl CbActiveReq {
             params.is_chat && params.reasoning_effort != "off",
         );
         let parse_tools_live = params.is_chat && params.tools_cfg.tools_active();
-        let tool_parser =
-            OpenAiToolCallStreamParser::new(parse_tools_live, params.tools_cfg.clone(), req_id.clone());
+        let tool_parser = OpenAiToolCallStreamParser::new(
+            parse_tools_live,
+            params.tools_cfg.clone(),
+            req_id.clone(),
+        );
         let topk_guard = RepetitionTopKEscalator::new_with_downshift(
             params.moe_top_k,
             params.is_chat && params.reasoning_effort != "off",
@@ -2924,10 +3243,16 @@ impl CbActiveReq {
         );
         Ok(Self {
             stream,
-            role_chunk_sent: false,
-            req_id,
-            created,
-            params,
+            proto: CbClientProto::OpenAi(Box::new(CbOpenAiProto {
+                role_chunk_sent: false,
+                req_id,
+                created,
+                params,
+                splitter,
+                tool_parser,
+                full_reasoning: String::new(),
+                full_content: String::new(),
+            })),
             queue_wait_ms,
             total_prompt_tokens,
             prompt_delta_tokens: total_prompt_tokens,
@@ -2937,12 +3262,142 @@ impl CbActiveReq {
             prompt_ms: 0.0,
             t_gen_start: None,
             utf8_stream: Utf8StreamDecoder::default(),
-            splitter,
-            tool_parser,
             topk_guard,
             generated: Vec::with_capacity(effective_max_tokens.min(1024) + 4),
-            full_reasoning: String::new(),
-            full_content: String::new(),
+            stopped_by_eos: false,
+            client_disconnected: false,
+            ring_slot,
+            owned_pages,
+            seq_tokens: Vec::with_capacity(total_prompt_tokens + 64),
+            pending_prompt: prompt_ids,
+            pending_prompt_offset: 0,
+            next_decode_tok: None,
+            batch_peak_slots: 1,
+            prefix_cache_source: "none",
+            prefix_cached_tokens: 0,
+            prefix_restore_ms: 0.0,
+            wd_stats,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_admitted_ui(
+        mut stream: TcpStream,
+        sse_headers_sent: bool,
+        engine: &Qwen4RealEngine,
+        req: StreamQueryReq,
+        prompt_ids: Vec<u32>,
+        queue_wait_ms: f64,
+        ring_slot: usize,
+        owned_pages: Vec<u16>,
+        max_cb_tokens: usize,
+        wd_stats: SwapWatchdogStats,
+    ) -> io::Result<Self> {
+        if !sse_headers_sent {
+            let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n";
+            stream.write_all(sse_hdr.as_bytes())?;
+            stream.flush()?;
+        }
+        let mem_at_ask = engine.metal.memory_snapshot();
+        let ask_phys_bytes = mem_at_ask.phys_footprint_bytes;
+        let core_gib = engine.core_arena.len() as f64 / GIB;
+        let exp_gib = (engine.expert_cache.total_arena_bytes()
+            + engine.expert_cache.offset_table_arena.len()) as f64
+            / GIB;
+        let ctx_gib = engine.context_arena.len() as f64 / GIB;
+
+        let total_prompt_tokens = prompt_ids.len();
+        let max_room = max_cb_tokens.saturating_sub(total_prompt_tokens).max(1);
+        let effective_max_tokens = if req.max_tokens == 0 {
+            max_room
+        } else {
+            req.max_tokens.min(max_room)
+        };
+        let rng_state: u64 = (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x1234_5678_9ABC_DEF1)
+            ^ ((ring_slot as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            | 1;
+
+        write_sse_event(
+            &mut stream,
+            "query_start",
+            &format!(
+                "{{\"prompt_tokens\":{},\"ctx_before\":0,\"kv_hot_cap\":{},\"max_seq\":{},\"ask_phys_gib\":{:.4},\"ask_rss_gib\":{:.4},\"ask_metal_gib\":{:.4},\"ask_sys_avail_gib\":{:.4},\"sys_total_gib\":{:.2},\"core_gib\":{:.3},\"exp_gib\":{:.3},\"ctx_gib\":{:.3},\"speculative\":false,\"top_k\":{},\"reasoning_effort\":\"{}\",\"prefill_mode\":\"{}\",\"niah_tokens\":0,\"niah_depth_pct\":50,\"niah_needle_pos\":0,\"niah_key\":\"\"}}",
+                total_prompt_tokens,
+                engine.kv_ram_cap,
+                engine.max_seq,
+                ask_phys_bytes as f64 / GIB,
+                mem_at_ask.resident_rss_bytes as f64 / GIB,
+                mem_at_ask.metal_allocated_bytes as f64 / GIB,
+                mem_at_ask.sys_avail_bytes as f64 / GIB,
+                mem_at_ask.sys_total_bytes as f64 / GIB,
+                core_gib,
+                exp_gib,
+                ctx_gib,
+                req.top_k,
+                json_escape(&req.reasoning_effort),
+                req.prefill_mode.as_str(),
+            ),
+        )?;
+
+        let topk_guard = RepetitionTopKEscalator::new_with_downshift(
+            req.top_k,
+            req.reasoning_effort != "off",
+            req.auto_downshift,
+        );
+        let now = Instant::now();
+        Ok(Self {
+            stream,
+            proto: CbClientProto::UiWeb(Box::new(CbUiWebProto {
+                reasoning_effort: req.reasoning_effort,
+                prefill_mode: req.prefill_mode,
+                temperature: req.temperature,
+                rep_penalty: req.rep_penalty,
+                ask_phys_bytes,
+                peak_phys_bytes: ask_phys_bytes,
+                t_query_start: now,
+                ttft_ms: 0.0,
+                prefill_tps: 0.0,
+                warm_start_time: None,
+                warm_start_toks: 0,
+                peak_window_tps: 0.0,
+                win_timer: now,
+                win_tok_mark: 0,
+                instant_tps: 0.0,
+                verify_steps: 0,
+                drafted_total: 0,
+                accepted_drafts: 0,
+                hits_before: engine.expert_cache.cache_hits,
+                misses_before: engine.expert_cache.cache_misses,
+                preloads_before: engine.expert_cache.async_preloaded,
+                bypasses_before: engine.expert_cache.transient_bypasses,
+                markov_before: engine.markov_preloader.markov_preloads,
+                nvme_before: engine.expert_cache.nvme_bytes_read,
+                prof_trunk_before: engine.prof_trunk_gpu_ms,
+                prof_lm_before: engine.prof_lm_head_ms,
+                prof_nvme_before: engine.prof_nvme_ms,
+                prof_ple_before: engine.prof_ple_cpu_ms,
+                prof_mtp_before: engine.prof_mtp_draft_ms,
+                prof_commit_before: engine.prof_commit_ms,
+                stat_fused_before: engine.stat_fused_passes,
+                stat_replays_before: engine.stat_cluster_replays,
+                stat_tree_alt_before: engine.stat_tree_alt_hits,
+                stat_fast49k_before: engine.stat_shortlist_fast_hits,
+                last_mem: mem_at_ask,
+            })),
+            queue_wait_ms,
+            total_prompt_tokens,
+            prompt_delta_tokens: total_prompt_tokens,
+            effective_max_tokens,
+            rng_state,
+            t_prefill_start: now,
+            prompt_ms: 0.0,
+            t_gen_start: None,
+            utf8_stream: Utf8StreamDecoder::default(),
+            topk_guard,
+            generated: Vec::with_capacity(effective_max_tokens.min(1024) + 4),
             stopped_by_eos: false,
             client_disconnected: false,
             ring_slot,
@@ -2960,27 +3415,103 @@ impl CbActiveReq {
     }
 
     #[inline]
+    fn temperature(&self) -> f32 {
+        match &self.proto {
+            CbClientProto::OpenAi(o) => o.params.temperature,
+            CbClientProto::UiWeb(u) => u.temperature,
+        }
+    }
+
+    #[inline]
+    fn rep_penalty(&self) -> f32 {
+        match &self.proto {
+            CbClientProto::OpenAi(o) => o.params.rep_penalty,
+            CbClientProto::UiWeb(u) => u.rep_penalty,
+        }
+    }
+
+    #[inline]
     fn needs_prefill(&self) -> bool {
         self.pending_prompt_offset < self.pending_prompt.len()
     }
 
     #[inline]
     fn is_finished(&self) -> bool {
+        let hit_stop = match &self.proto {
+            CbClientProto::OpenAi(o) => o.splitter.hit_stop,
+            CbClientProto::UiWeb(_) => false,
+        };
         self.client_disconnected
             || self.stopped_by_eos
-            || self.splitter.hit_stop
+            || hit_stop
             || (!self.needs_prefill() && self.next_decode_tok.is_none())
             || (!self.needs_prefill() && self.generated.len() >= self.effective_max_tokens)
     }
 
+    fn emit_ui_prefill_progress_if_needed(&mut self, engine: &Qwen4RealEngine) {
+        if self.client_disconnected || self.pending_prompt.len() < 128 {
+            return;
+        }
+        let CbClientProto::UiWeb(ref mut ui) = self.proto else {
+            return;
+        };
+        let done = self.pending_prompt_offset;
+        let total = self.pending_prompt.len();
+        let elapsed_s = self.t_prefill_start.elapsed().as_secs_f64().max(1e-6);
+        let pf_tps = (done as f64) / elapsed_s;
+        let eta_s = if pf_tps > 0.1 {
+            (total.saturating_sub(done) as f64) / pf_tps
+        } else {
+            0.0
+        };
+        let ms = engine.metal.memory_snapshot();
+        ui.last_mem = ms;
+        if ms.phys_footprint_bytes > ui.peak_phys_bytes {
+            ui.peak_phys_bytes = ms.phys_footprint_bytes;
+        }
+        let prog_json = format!(
+            "{{\"done_tokens\":{},\"total_tokens\":{},\"kept_tokens\":{},\"filter_ms\":0.00,\"prefill_mode\":\"{}\",\"pct\":{:.1},\"prefill_tps\":{:.2},\"elapsed_s\":{:.2},\"eta_s\":{:.1},\"kv_hot_cap\":{},\"kv_zero_write\":{},\"kv_cold_ram_mib\":{:.1},\"kv_gate_eps\":{:.4},\"kv_evicted\":{},\"kv_swapped_in\":{},\"kv_lse_skips\":{},\"kv_lse_triggers\":{},\"kv_ssd_write_mib\":{:.2},\"kv_ssd_read_mib\":{:.2},\"phys_gib\":{:.4},\"rss_gib\":{:.4},\"metal_gib\":{:.4},\"sys_avail_gib\":{:.4},\"swap_gib\":{:.2}}}",
+            done,
+            total,
+            done,
+            ui.prefill_mode.as_str(),
+            (done as f64 * 100.0) / (total.max(1) as f64),
+            pf_tps,
+            elapsed_s,
+            eta_s,
+            engine.kv_ram_cap,
+            engine.kv_slab.is_zero_write_ssd(),
+            engine.kv_slab.cold_ram_bytes_used() as f64 / MIB,
+            engine.effective_gate_eps(),
+            engine.kv_slab.total_pages_evicted,
+            engine.kv_slab.total_pages_swapped_in,
+            engine.kv_slab.total_gate_skips,
+            engine.kv_slab.total_gate_triggers,
+            engine.kv_slab.total_ssd_bytes_written() as f64 / MIB,
+            engine.kv_slab.total_ssd_bytes_read as f64 / MIB,
+            ms.phys_footprint_bytes as f64 / GIB,
+            ms.resident_rss_bytes as f64 / GIB,
+            ms.metal_allocated_bytes as f64 / GIB,
+            ms.sys_avail_bytes as f64 / GIB,
+            ms.swap_used_bytes as f64 / GIB,
+        );
+        if write_sse_event(&mut self.stream, "prefill_progress", &prog_json).is_err() {
+            self.client_disconnected = true;
+            self.next_decode_tok = None;
+        }
+    }
+
     fn send_role_chunk_if_needed(&mut self) -> bool {
-        if self.params.stream && self.params.is_chat && !self.role_chunk_sent {
-            self.role_chunk_sent = true;
-            let id_esc = json_escape(&self.req_id);
-            let model_esc = json_escape(&self.params.model);
+        let CbClientProto::OpenAi(ref mut oa) = self.proto else {
+            return true;
+        };
+        if oa.params.stream && oa.params.is_chat && !oa.role_chunk_sent {
+            oa.role_chunk_sent = true;
+            let id_esc = json_escape(&oa.req_id);
+            let model_esc = json_escape(&oa.params.model);
             let role_chunk = format!(
                 "{{\"id\":\"{id_esc}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"logprobs\":null,\"finish_reason\":null}}]}}",
-                self.created
+                oa.created
             );
             if write_openai_sse_data(&mut self.stream, &role_chunk).is_err() {
                 self.client_disconnected = true;
@@ -2990,25 +3521,28 @@ impl CbActiveReq {
         true
     }
 
-    fn emit_delta(
+    fn emit_openai_delta(
         &mut self,
         reason_delta: &str,
         content_delta: &str,
         new_calls: &[ParsedToolCall],
     ) -> bool {
+        let CbClientProto::OpenAi(ref mut oa) = self.proto else {
+            return true;
+        };
         if !reason_delta.is_empty() {
-            self.full_reasoning.push_str(reason_delta);
+            oa.full_reasoning.push_str(reason_delta);
         }
         if !content_delta.is_empty() {
-            self.full_content.push_str(content_delta);
+            oa.full_content.push_str(content_delta);
         }
-        if !self.params.stream {
+        if !oa.params.stream {
             return true;
         }
-        let id_esc = json_escape(&self.req_id);
-        let model_esc = json_escape(&self.params.model);
-        let created = self.created;
-        if self.params.is_chat {
+        let id_esc = json_escape(&oa.req_id);
+        let model_esc = json_escape(&oa.params.model);
+        let created = oa.created;
+        if oa.params.is_chat {
             if !reason_delta.is_empty() {
                 let chunk = format!(
                     "{{\"id\":\"{id_esc}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{}\"}},\"logprobs\":null,\"finish_reason\":null}}]}}",
@@ -3060,7 +3594,82 @@ impl CbActiveReq {
         true
     }
 
-    fn accept_sampled_token(&mut self, tok: u32, tokenizer: &Qwen4Tokenizer, is_first: bool) {
+    fn on_prefill_finished(&mut self, first_tok: u32, engine: &Qwen4RealEngine) {
+        self.prompt_ms = self.t_prefill_start.elapsed().as_secs_f64() * 1000.0;
+        let now = Instant::now();
+        self.t_gen_start = Some(now);
+        match self.proto {
+            CbClientProto::OpenAi(_) => {
+                if self.send_role_chunk_if_needed() {
+                    self.accept_openai_token(first_tok, &engine.tokenizer, true);
+                }
+            }
+            CbClientProto::UiWeb(ref mut ui) => {
+                let ttft_ms = self.prompt_ms;
+                let prefill_tps =
+                    (self.total_prompt_tokens as f64) / (ttft_ms / 1000.0).max(1e-6);
+                let mem_prefill = engine.metal.memory_snapshot();
+                if mem_prefill.phys_footprint_bytes > ui.peak_phys_bytes {
+                    ui.peak_phys_bytes = mem_prefill.phys_footprint_bytes;
+                }
+                ui.last_mem = mem_prefill;
+                ui.ttft_ms = ttft_ms;
+                ui.prefill_tps = prefill_tps;
+                ui.win_timer = now;
+                ui.hits_before = engine.expert_cache.cache_hits;
+                ui.misses_before = engine.expert_cache.cache_misses;
+                ui.preloads_before = engine.expert_cache.async_preloaded;
+                ui.bypasses_before = engine.expert_cache.transient_bypasses;
+                ui.markov_before = engine.markov_preloader.markov_preloads;
+                ui.nvme_before = engine.expert_cache.nvme_bytes_read;
+                ui.prof_trunk_before = engine.prof_trunk_gpu_ms;
+                ui.prof_lm_before = engine.prof_lm_head_ms;
+                ui.prof_nvme_before = engine.prof_nvme_ms;
+                ui.prof_ple_before = engine.prof_ple_cpu_ms;
+                ui.prof_mtp_before = engine.prof_mtp_draft_ms;
+                ui.prof_commit_before = engine.prof_commit_ms;
+                ui.stat_fused_before = engine.stat_fused_passes;
+                ui.stat_replays_before = engine.stat_cluster_replays;
+                ui.stat_tree_alt_before = engine.stat_tree_alt_hits;
+                ui.stat_fast49k_before = engine.stat_shortlist_fast_hits;
+
+                let mut first_piece = String::new();
+                if Qwen4Tokenizer::is_stop_token(first_tok) {
+                    self.stopped_by_eos = true;
+                    self.next_decode_tok = None;
+                } else if self.effective_max_tokens > 0 {
+                    first_piece = self
+                        .utf8_stream
+                        .push_bytes(engine.tokenizer.token_bytes(first_tok));
+                    self.generated.push(first_tok);
+                    if let Some(ev) = self.topk_guard.observe(&self.generated, 1) {
+                        log_topk_escalation("UI-CB", ev);
+                    }
+                    if self.generated.len() >= self.effective_max_tokens {
+                        self.next_decode_tok = None;
+                    } else {
+                        self.next_decode_tok = Some(first_tok);
+                    }
+                }
+                let pf_json = format!(
+                    "{{\"ttft_ms\":{:.2},\"prefill_tps\":{:.2},\"prefill_phys_gib\":{:.4},\"prefill_rss_gib\":{:.4},\"gdsf_pop\":{},\"gdsf_cap\":{},\"first_delta\":\"{}\"}}",
+                    ttft_ms,
+                    prefill_tps,
+                    mem_prefill.phys_footprint_bytes as f64 / GIB,
+                    mem_prefill.resident_rss_bytes as f64 / GIB,
+                    engine.expert_cache.dynamic_populated(),
+                    engine.expert_cache.dynamic_slots,
+                    json_escape(&first_piece),
+                );
+                if write_sse_event(&mut self.stream, "prefill_done", &pf_json).is_err() {
+                    self.client_disconnected = true;
+                    self.next_decode_tok = None;
+                }
+            }
+        }
+    }
+
+    fn accept_openai_token(&mut self, tok: u32, tokenizer: &Qwen4Tokenizer, is_first: bool) {
         if Qwen4Tokenizer::is_stop_token(tok) {
             self.stopped_by_eos = true;
             self.next_decode_tok = None;
@@ -3086,38 +3695,359 @@ impl CbActiveReq {
                 log_topk_escalation("OpenAI-CB", ev);
             }
         }
-        let (rd, cd_raw) = self.splitter.push(&piece);
-        let (cd, tcs) = self.tool_parser.push(&cd_raw);
-        if !self.emit_delta(&rd, &cd, &tcs) {
+        let (rd, cd, tcs, hit_stop) = {
+            let CbClientProto::OpenAi(ref mut oa) = self.proto else {
+                return;
+            };
+            let (rd, cd_raw) = oa.splitter.push(&piece);
+            let (cd, tcs) = oa.tool_parser.push(&cd_raw);
+            (rd, cd, tcs, oa.splitter.hit_stop)
+        };
+        if !self.emit_openai_delta(&rd, &cd, &tcs) {
             self.next_decode_tok = None;
             return;
         }
-        if self.splitter.hit_stop || self.generated.len() >= self.effective_max_tokens {
+        if hit_stop || self.generated.len() >= self.effective_max_tokens {
             self.next_decode_tok = None;
         } else {
             self.next_decode_tok = Some(tok);
         }
     }
 
-    fn finish_and_send(mut self) -> (Vec<u16>, usize) {
+    fn accept_sampled_token(
+        &mut self,
+        tok: u32,
+        engine: &Qwen4RealEngine,
+        cur_active_slots: usize,
+        max_cb_slots: usize,
+    ) {
+        match self.proto {
+            CbClientProto::OpenAi(_) => self.accept_openai_token(tok, &engine.tokenizer, false),
+            CbClientProto::UiWeb(_) => {
+                if Qwen4Tokenizer::is_stop_token(tok) {
+                    self.stopped_by_eos = true;
+                    self.next_decode_tok = None;
+                    return;
+                }
+                if self.generated.len() >= self.effective_max_tokens {
+                    self.next_decode_tok = None;
+                    return;
+                }
+                let step_delta = self
+                    .utf8_stream
+                    .push_bytes(engine.tokenizer.token_bytes(tok));
+                self.generated.push(tok);
+                let step_unc = StepUncertainty {
+                    shortlist_hit: engine.last_head_used_shortlist,
+                    drafted: 0,
+                    accepted: 0,
+                };
+                if let Some(ev) = self.topk_guard.observe_step(&self.generated, 1, step_unc) {
+                    log_topk_escalation("UI-CB", ev);
+                }
+                if self.generated.len() >= self.effective_max_tokens {
+                    self.next_decode_tok = None;
+                } else {
+                    self.next_decode_tok = Some(tok);
+                }
+
+                let gen_toks = self.generated.len();
+                let gen_ms = self
+                    .t_gen_start
+                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                let ctx_tokens = self.seq_tokens.len();
+                let batch_peak = self.batch_peak_slots;
+
+                let step_json = {
+                    let CbClientProto::UiWeb(ref mut ui) = self.proto else {
+                        return;
+                    };
+                    ui.verify_steps += 1;
+                    if gen_toks >= 32 && ui.warm_start_time.is_none() {
+                        ui.warm_start_time = Some(Instant::now());
+                        ui.warm_start_toks = gen_toks;
+                    }
+                    if gen_toks.saturating_sub(ui.win_tok_mark) >= 8 {
+                        let dt = ui.win_timer.elapsed().as_secs_f64();
+                        if dt > 0.005 {
+                            ui.instant_tps = (gen_toks - ui.win_tok_mark) as f64 / dt;
+                            if ui.instant_tps > ui.peak_window_tps {
+                                ui.peak_window_tps = ui.instant_tps;
+                            }
+                        }
+                        ui.win_timer = Instant::now();
+                        ui.win_tok_mark = gen_toks;
+                    }
+                    let total_ms = ui.t_query_start.elapsed().as_secs_f64() * 1000.0;
+                    let overall_tps = (gen_toks as f64) / (gen_ms / 1000.0).max(1e-6);
+                    if ui.instant_tps <= 0.01 {
+                        ui.instant_tps = overall_tps;
+                    }
+                    if ui.peak_window_tps < overall_tps {
+                        ui.peak_window_tps = overall_tps;
+                    }
+                    let warm_tps = if let Some(wt) = ui.warm_start_time {
+                        let dt = wt.elapsed().as_secs_f64();
+                        let dtok = gen_toks.saturating_sub(ui.warm_start_toks);
+                        if dt > 0.01 && dtok >= 8 {
+                            dtok as f64 / dt
+                        } else {
+                            overall_tps
+                        }
+                    } else {
+                        overall_tps
+                    };
+                    let mem_now = if ui.verify_steps % 4 == 1 {
+                        ui.last_mem = engine.metal.memory_snapshot();
+                        ui.last_mem
+                    } else {
+                        ui.last_mem
+                    };
+                    if mem_now.phys_footprint_bytes > ui.peak_phys_bytes {
+                        ui.peak_phys_bytes = mem_now.phys_footprint_bytes;
+                    }
+                    let ghits = engine.expert_cache.cache_hits.saturating_sub(ui.hits_before);
+                    let gmiss = engine
+                        .expert_cache
+                        .cache_misses
+                        .saturating_sub(ui.misses_before);
+                    let gpre = engine
+                        .expert_cache
+                        .async_preloaded
+                        .saturating_sub(ui.preloads_before);
+                    let gbyp = engine
+                        .expert_cache
+                        .transient_bypasses
+                        .saturating_sub(ui.bypasses_before);
+                    let gmkv = engine
+                        .markov_preloader
+                        .markov_preloads
+                        .saturating_sub(ui.markov_before);
+                    let hit_rate = (ghits as f64 * 100.0) / ((ghits + gmiss).max(1) as f64);
+                    let nvme_mib = (engine
+                        .expert_cache
+                        .nvme_bytes_read
+                        .saturating_sub(ui.nvme_before)) as f64
+                        / MIB;
+                    let vp = ui.verify_steps.max(1) as f64;
+                    let acc_pct = if ui.drafted_total > 0 {
+                        (ui.accepted_drafts as f64 * 100.0) / (ui.drafted_total as f64)
+                    } else {
+                        0.0
+                    };
+                    let ple_mib = (engine.ple_engine.cached_rows() * 544) as f64 / MIB;
+                    format!(
+                        "{{\"delta\":\"{}\",\"tokens\":{},\"ttft_ms\":{:.2},\"gen_ms\":{:.2},\"total_ms\":{:.2},\"overall_tps\":{:.2},\"warm_tps\":{:.2},\"instant_tps\":{:.2},\"peak_tps\":{:.2},\"tpot_ms\":{:.2},\"ask_phys_gib\":{:.4},\"phys_gib\":{:.4},\"rss_gib\":{:.4},\"metal_gib\":{:.4},\"sys_avail_gib\":{:.4},\"peak_phys_gib\":{:.4},\"delta_ram_mib\":{:.2},\"ple_mib\":{:.2},\"ctx_tokens\":{},\"verify_passes\":{},\"fused_passes\":{},\"replays\":{},\"fast_49k\":{},\"acc_pct\":{:.1},\"avg_tok_pass\":{:.2},\"tree_b\":{},\"hit_rate\":{:.2},\"sync_misses\":{},\"async_preloads\":{},\"gdsf_pop\":{},\"gdsf_cap\":{},\"bypasses\":{},\"markov\":{},\"nvme_mib\":{:.2},\"nvme_per_tok\":{:.2},\"x_trunk\":{:.2},\"x_lm\":{:.2},\"x_nvme\":{:.2},\"x_ple\":{:.2},\"x_mtp\":{:.2},\"x_commit\":{:.3},\"active_top_k\":{},\"base_top_k\":{},\"floor_top_k\":{},\"topk_escalated\":{},\"topk_sticky\":{},\"topk_escalations\":{},\"topk_escalated_tokens\":{},\"topk_u_boosted\":{},\"topk_u_boosts\":{},\"topk_u_tokens\":{},\"topk_downshift_mode\":{},\"topk_downshifted\":{},\"topk_downshifts\":{},\"topk_downshifted_tokens\":{},\"topk_reason\":\"{}\",\"cb_active_slots\":{},\"cb_max_slots\":{},\"cb_peak_slots\":{}}}",
+                        json_escape(&step_delta),
+                        gen_toks,
+                        ui.ttft_ms,
+                        gen_ms,
+                        total_ms,
+                        overall_tps,
+                        warm_tps,
+                        ui.instant_tps,
+                        ui.peak_window_tps,
+                        gen_ms / (gen_toks.max(1) as f64),
+                        ui.ask_phys_bytes as f64 / GIB,
+                        mem_now.phys_footprint_bytes as f64 / GIB,
+                        mem_now.resident_rss_bytes as f64 / GIB,
+                        mem_now.metal_allocated_bytes as f64 / GIB,
+                        mem_now.sys_avail_bytes as f64 / GIB,
+                        ui.peak_phys_bytes as f64 / GIB,
+                        (mem_now.phys_footprint_bytes as f64 - ui.ask_phys_bytes as f64) / MIB,
+                        ple_mib,
+                        ctx_tokens,
+                        ui.verify_steps,
+                        engine
+                            .stat_fused_passes
+                            .saturating_sub(ui.stat_fused_before),
+                        engine
+                            .stat_cluster_replays
+                            .saturating_sub(ui.stat_replays_before),
+                        engine
+                            .stat_shortlist_fast_hits
+                            .saturating_sub(ui.stat_fast49k_before),
+                        acc_pct,
+                        (gen_toks as f64) / vp,
+                        engine
+                            .stat_tree_alt_hits
+                            .saturating_sub(ui.stat_tree_alt_before),
+                        hit_rate,
+                        gmiss,
+                        gpre,
+                        engine.expert_cache.dynamic_populated(),
+                        engine.expert_cache.dynamic_slots,
+                        gbyp,
+                        gmkv,
+                        nvme_mib,
+                        nvme_mib / (gen_toks.max(1) as f64),
+                        (engine.prof_trunk_gpu_ms - ui.prof_trunk_before).max(0.0) / vp,
+                        (engine.prof_lm_head_ms - ui.prof_lm_before).max(0.0) / vp,
+                        (engine.prof_nvme_ms - ui.prof_nvme_before).max(0.0) / vp,
+                        (engine.prof_ple_cpu_ms - ui.prof_ple_before).max(0.0) / vp,
+                        (engine.prof_mtp_draft_ms - ui.prof_mtp_before).max(0.0) / vp,
+                        (engine.prof_commit_ms - ui.prof_commit_before).max(0.0) / vp,
+                        self.topk_guard.active_top_k(),
+                        self.topk_guard.base_top_k(),
+                        self.topk_guard.floor_top_k(),
+                        self.topk_guard.is_escalated(),
+                        self.topk_guard.is_sticky(),
+                        self.topk_guard.escalation_count(),
+                        self.topk_guard.escalated_tokens(),
+                        self.topk_guard.is_uncertainty_boosted(),
+                        self.topk_guard.uncertainty_boosts(),
+                        self.topk_guard.uncertainty_boost_tokens(),
+                        self.topk_guard.downshift_enabled(),
+                        self.topk_guard.is_downshifted(),
+                        self.topk_guard.downshift_count(),
+                        self.topk_guard.downshifted_tokens(),
+                        self.topk_guard.last_reason().map(|r| r.tag()).unwrap_or(""),
+                        cur_active_slots,
+                        max_cb_slots,
+                        batch_peak,
+                    )
+                };
+                if write_sse_event(&mut self.stream, "step", &step_json).is_err() {
+                    self.client_disconnected = true;
+                    self.next_decode_tok = None;
+                }
+            }
+        }
+    }
+
+    fn finish_and_send(mut self, engine: &Qwen4RealEngine) -> (Vec<u16>, usize) {
         let gen_len = self.generated.len();
+        if matches!(self.proto, CbClientProto::UiWeb(_)) {
+            if self.client_disconnected {
+                return (self.owned_pages, gen_len);
+            }
+            let CbClientProto::UiWeb(mut ui) = self.proto else {
+                unreachable!();
+            };
+            let gen_ms = self
+                .t_gen_start
+                .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            let total_ms = ui.t_query_start.elapsed().as_secs_f64() * 1000.0;
+            let overall_tps = (gen_len as f64) / (gen_ms / 1000.0).max(1e-6);
+            let warm_tps = if let Some(wt) = ui.warm_start_time {
+                let dt = wt.elapsed().as_secs_f64();
+                let dtok = gen_len.saturating_sub(ui.warm_start_toks);
+                if dt > 0.01 && dtok >= 8 {
+                    dtok as f64 / dt
+                } else {
+                    overall_tps
+                }
+            } else {
+                overall_tps
+            };
+            if ui.peak_window_tps < warm_tps {
+                ui.peak_window_tps = warm_tps;
+            }
+            let mem_end = engine.metal.memory_snapshot();
+            if mem_end.phys_footprint_bytes > ui.peak_phys_bytes {
+                ui.peak_phys_bytes = mem_end.phys_footprint_bytes;
+            }
+            let ghits = engine.expert_cache.cache_hits.saturating_sub(ui.hits_before);
+            let gmiss = engine
+                .expert_cache
+                .cache_misses
+                .saturating_sub(ui.misses_before);
+            let gbyp = engine
+                .expert_cache
+                .transient_bypasses
+                .saturating_sub(ui.bypasses_before);
+            let gmkv = engine
+                .markov_preloader
+                .markov_preloads
+                .saturating_sub(ui.markov_before);
+            let hit_rate = (ghits as f64 * 100.0) / ((ghits + gmiss).max(1) as f64);
+            let nvme_mib = (engine
+                .expert_cache
+                .nvme_bytes_read
+                .saturating_sub(ui.nvme_before)) as f64
+                / MIB;
+            let acc_pct = if ui.drafted_total > 0 {
+                (ui.accepted_drafts as f64 * 100.0) / (ui.drafted_total as f64)
+            } else {
+                0.0
+            };
+            let done_json = format!(
+                "{{\"tokens\":{},\"prompt_tokens\":{},\"ttft_ms\":{:.2},\"prefill_tps\":{:.2},\"gen_ms\":{:.2},\"total_ms\":{:.2},\"overall_tps\":{:.2},\"warm_tps\":{:.2},\"peak_tps\":{:.2},\"tpot_ms\":{:.2},\"ask_phys_gib\":{:.4},\"end_phys_gib\":{:.4},\"peak_phys_gib\":{:.4},\"end_rss_gib\":{:.4},\"metal_gib\":{:.4},\"sys_avail_gib\":{:.4},\"delta_ram_mib\":{:.2},\"hit_rate\":{:.2},\"nvme_mib\":{:.2},\"nvme_per_tok\":{:.2},\"acc_pct\":{:.1},\"avg_tok_pass\":{:.2},\"tree_b\":{},\"bypasses\":{},\"markov\":{},\"ctx_tokens\":{},\"reasoning_effort\":\"{}\",\"base_top_k\":{},\"floor_top_k\":{},\"active_top_k\":{},\"topk_escalations\":{},\"topk_escalated_tokens\":{},\"topk_u_boosts\":{},\"topk_u_tokens\":{},\"topk_downshift_mode\":{},\"topk_downshifts\":{},\"topk_downshifted_tokens\":{},\"topk_sticky\":{},\"topk_reason\":\"{}\",\"continuous_batch\":true,\"cb_peak_slots\":{}}}",
+                gen_len,
+                self.total_prompt_tokens,
+                ui.ttft_ms,
+                ui.prefill_tps,
+                gen_ms,
+                total_ms,
+                overall_tps,
+                warm_tps,
+                ui.peak_window_tps,
+                gen_ms / (gen_len.max(1) as f64),
+                ui.ask_phys_bytes as f64 / GIB,
+                mem_end.phys_footprint_bytes as f64 / GIB,
+                ui.peak_phys_bytes as f64 / GIB,
+                mem_end.resident_rss_bytes as f64 / GIB,
+                mem_end.metal_allocated_bytes as f64 / GIB,
+                mem_end.sys_avail_bytes as f64 / GIB,
+                (mem_end.phys_footprint_bytes as f64 - ui.ask_phys_bytes as f64) / MIB,
+                hit_rate,
+                nvme_mib,
+                nvme_mib / (gen_len.max(1) as f64),
+                acc_pct,
+                (gen_len as f64) / (ui.verify_steps.max(1) as f64),
+                engine
+                    .stat_tree_alt_hits
+                    .saturating_sub(ui.stat_tree_alt_before),
+                gbyp,
+                gmkv,
+                self.seq_tokens.len(),
+                json_escape(&ui.reasoning_effort),
+                self.topk_guard.base_top_k(),
+                self.topk_guard.floor_top_k(),
+                self.topk_guard.active_top_k(),
+                self.topk_guard.escalation_count(),
+                self.topk_guard.escalated_tokens(),
+                self.topk_guard.uncertainty_boosts(),
+                self.topk_guard.uncertainty_boost_tokens(),
+                self.topk_guard.downshift_enabled(),
+                self.topk_guard.downshift_count(),
+                self.topk_guard.downshifted_tokens(),
+                self.topk_guard.is_sticky(),
+                self.topk_guard.last_reason().map(|r| r.tag()).unwrap_or(""),
+                self.batch_peak_slots,
+            );
+            let _ = write_sse_event(&mut self.stream, "done", &done_json);
+            return (self.owned_pages, gen_len);
+        }
+
         if !self.client_disconnected {
-            let (tail_r, tail_c_raw) = self.splitter.finalize();
-            let (tail_c1, mut tail_tcs) = self.tool_parser.push(&tail_c_raw);
-            let (tail_c2, tail_tcs2) = self.tool_parser.finalize();
-            tail_tcs.extend(tail_tcs2);
-            let mut tail_c = tail_c1;
-            tail_c.push_str(&tail_c2);
-            let _ = self.emit_delta(&tail_r, &tail_c, &tail_tcs);
+            let (tail_r, tail_c, tail_tcs) = {
+                let CbClientProto::OpenAi(ref mut oa) = self.proto else {
+                    unreachable!();
+                };
+                let (tail_r, tail_c_raw) = oa.splitter.finalize();
+                let (tail_c1, mut tail_tcs) = oa.tool_parser.push(&tail_c_raw);
+                let (tail_c2, tail_tcs2) = oa.tool_parser.finalize();
+                tail_tcs.extend(tail_tcs2);
+                let mut tail_c = tail_c1;
+                tail_c.push_str(&tail_c2);
+                (tail_r, tail_c, tail_tcs)
+            };
+            let _ = self.emit_openai_delta(&tail_r, &tail_c, &tail_tcs);
         }
         if self.client_disconnected {
             return (self.owned_pages, gen_len);
         }
 
-        let has_tool_calls = !self.tool_parser.parsed_calls.is_empty();
+        let CbClientProto::OpenAi(mut oa) = self.proto else {
+            unreachable!();
+        };
+        let has_tool_calls = !oa.tool_parser.parsed_calls.is_empty();
         let finish_reason = if has_tool_calls {
             "tool_calls"
-        } else if self.stopped_by_eos || self.splitter.hit_stop {
+        } else if self.stopped_by_eos || oa.splitter.hit_stop {
             "stop"
         } else if gen_len >= self.effective_max_tokens {
             "length"
@@ -3155,12 +4085,12 @@ impl CbActiveReq {
             self.batch_peak_slots,
         );
 
-        let id_esc = json_escape(&self.req_id);
-        let model_esc = json_escape(&self.params.model);
-        let created = self.created;
+        let id_esc = json_escape(&oa.req_id);
+        let model_esc = json_escape(&oa.params.model);
+        let created = oa.created;
 
-        if self.params.stream {
-            let end_chunk = if self.params.is_chat {
+        if oa.params.stream {
+            let end_chunk = if oa.params.is_chat {
                 format!(
                     "{{\"id\":\"{id_esc}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}]}}"
                 )
@@ -3170,10 +4100,10 @@ impl CbActiveReq {
                 )
             };
             let _ = write_openai_sse_data(&mut self.stream, &end_chunk);
-            if self.params.include_usage {
+            if oa.params.include_usage {
                 let usage_chunk = format!(
                     "{{\"id\":\"{id_esc}\",\"object\":\"{}\",\"created\":{created},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[],\"usage\":{usage_json},\"timings\":{timings_json}}}",
-                    if self.params.is_chat { "chat.completion.chunk" } else { "text_completion" }
+                    if oa.params.is_chat { "chat.completion.chunk" } else { "text_completion" }
                 );
                 let _ = write_openai_sse_data(&mut self.stream, &usage_chunk);
             }
@@ -3181,25 +4111,25 @@ impl CbActiveReq {
             return (self.owned_pages, gen_len);
         }
 
-        let body = if self.params.is_chat {
-            if !has_tool_calls && self.params.tools_cfg.wants_json_response() {
-                self.full_content = strip_markdown_json_fence(&self.full_content);
+        let body = if oa.params.is_chat {
+            if !has_tool_calls && oa.params.tools_cfg.wants_json_response() {
+                oa.full_content = strip_markdown_json_fence(&oa.full_content);
             }
-            let reason_field = if !self.full_reasoning.is_empty() {
+            let reason_field = if !oa.full_reasoning.is_empty() {
                 format!(
                     ",\"reasoning_content\":\"{}\"",
-                    json_escape(&self.full_reasoning)
+                    json_escape(&oa.full_reasoning)
                 )
             } else {
                 String::new()
             };
-            let content_json = if has_tool_calls && self.full_content.trim().is_empty() {
+            let content_json = if has_tool_calls && oa.full_content.trim().is_empty() {
                 "null".to_string()
             } else {
-                format!("\"{}\"", json_escape(&self.full_content))
+                format!("\"{}\"", json_escape(&oa.full_content))
             };
             let tool_calls_field = if has_tool_calls {
-                let items: Vec<String> = self
+                let items: Vec<String> = oa
                     .tool_parser
                     .parsed_calls
                     .iter()
@@ -3215,7 +4145,7 @@ impl CbActiveReq {
         } else {
             format!(
                 "{{\"id\":\"{id_esc}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{usage_json},\"timings\":{timings_json}}}",
-                json_escape(&self.full_content),
+                json_escape(&oa.full_content),
             )
         };
         send_json_response(&mut self.stream, "200 OK", &body);
@@ -3286,11 +4216,12 @@ fn run_continuous_batch_session(
     last_activity_secs: &AtomicU64,
     cb_max_slots: usize,
     initial_promoted: Option<CbActiveReq>,
-    initial_seed: Option<(TcpStream, bool, f64, Vec<u32>, OpenAiGenParams)>,
+    initial_seed: Option<CbSeed>,
 ) {
     let t_session = Instant::now();
     let max_slots = cb_max_slots.clamp(1, engine.cb_max_slots.min(CB_MAX_SLOTS));
     let ring_slots = engine.ring_slots;
+    let rag_off = meta.rag_config.mode == RagMode::Off;
     let mut kv_pool = CbKvPagePool::new(engine.kv_slab.hot_ram_pages);
     let max_cb_tokens = (kv_pool.total_pages() * KV_PAGE_TOKENS).min(QSA_MAX_SEL_STRIDE);
     let mut used_ring_mask: u64 = 0;
@@ -3303,36 +4234,78 @@ fn run_continuous_batch_session(
             used_ring_mask |= 1u64 << promoted.ring_slot;
             active.push(promoted);
         } else {
-            let _ = promoted.finish_and_send();
+            let _ = promoted.finish_and_send(engine);
             live.completed_requests.fetch_add(1, Ordering::Relaxed);
             return;
         }
-    } else if let Some((stream, sse_sent, queue_wait_ms, prompt_ids, params)) = initial_seed {
+    } else if let Some(seed) = initial_seed {
         engine.reset_state();
         let wd_stats = engine.poll_swap_watchdog();
-        let need_pg = prompt_ids.len().div_ceil(KV_PAGE_TOKENS).max(1);
-        if let (Some(slot), Some(pages)) = (
-            alloc_free_ring_slot(&mut used_ring_mask, ring_slots),
-            kv_pool.alloc_pages(need_pg),
-        ) {
-            engine.zero_ring_slot(slot);
-            match CbActiveReq::new_admitted(
+        match seed {
+            CbSeed::OpenAi {
                 stream,
                 sse_sent,
-                meta,
+                queue_wait_ms,
                 prompt_ids,
                 params,
-                queue_wait_ms,
-                slot,
-                pages,
-                max_cb_tokens,
-                wd_stats,
-            ) {
-                Ok(req) => active.push(req),
-                Err(_) => return,
+            } => {
+                let need_pg = prompt_ids.len().div_ceil(KV_PAGE_TOKENS).max(1);
+                if let (Some(slot), Some(pages)) = (
+                    alloc_free_ring_slot(&mut used_ring_mask, ring_slots),
+                    kv_pool.alloc_pages(need_pg),
+                ) {
+                    engine.zero_ring_slot(slot);
+                    match CbActiveReq::new_admitted_openai(
+                        stream,
+                        sse_sent,
+                        meta,
+                        prompt_ids,
+                        params,
+                        queue_wait_ms,
+                        slot,
+                        pages,
+                        max_cb_tokens,
+                        wd_stats,
+                    ) {
+                        Ok(req) => active.push(req),
+                        Err(_) => return,
+                    }
+                } else {
+                    return;
+                }
             }
-        } else {
-            return;
+            CbSeed::UiWeb {
+                stream,
+                sse_sent,
+                queue_wait_ms,
+                req,
+                prompt_ids,
+            } => {
+                let need_pg = prompt_ids.len().div_ceil(KV_PAGE_TOKENS).max(1);
+                if let (Some(slot), Some(pages)) = (
+                    alloc_free_ring_slot(&mut used_ring_mask, ring_slots),
+                    kv_pool.alloc_pages(need_pg),
+                ) {
+                    engine.zero_ring_slot(slot);
+                    match CbActiveReq::new_admitted_ui(
+                        stream,
+                        sse_sent,
+                        engine,
+                        req,
+                        prompt_ids,
+                        queue_wait_ms,
+                        slot,
+                        pages,
+                        max_cb_tokens,
+                        wd_stats,
+                    ) {
+                        Ok(cb_req) => active.push(cb_req),
+                        Err(_) => return,
+                    }
+                } else {
+                    return;
+                }
+            }
         }
     }
 
@@ -3363,82 +4336,136 @@ fn run_continuous_batch_session(
     };
 
     engine.warm_fused_mode = true;
+    let mut last_status_refresh_active = 0usize;
 
     while !active.is_empty() {
-        // 1) Admit any newly arrived CB-eligible waiting jobs up to `max_slots` & available KV pages!
+        // 1) Admit any newly arrived CB-eligible waiting jobs (OpenAI `/v1/*` AND Web UI `/api/stream`)
+        //    up to `max_slots` & available KV pages!
         while active.len() < max_slots {
-            let Some(popped) = queue.try_pop_matching(is_cb_eligible_payload) else {
+            let Some(popped) =
+                queue.try_pop_matching(|p| is_cb_eligible_payload_for(p, rag_off))
+            else {
                 break;
             };
-            let (is_chat, body_ref) = match &popped.job.payload {
-                InferenceJobPayload::OpenAiChat { body, .. } => (true, body.as_str()),
-                InferenceJobPayload::OpenAiCompletion { body } => (false, body.as_str()),
+            match &popped.job.payload {
+                InferenceJobPayload::OpenAiChat { body, .. }
+                | InferenceJobPayload::OpenAiCompletion { body } => {
+                    let is_chat =
+                        matches!(popped.job.payload, InferenceJobPayload::OpenAiChat { .. });
+                    let parsed =
+                        parse_openai_text_for_cb(body.as_str(), is_chat, &engine.tokenizer, meta);
+                    let (prompt_ids, params) = match parsed {
+                        Ok(pair) => pair,
+                        Err(err_msg) => {
+                            let sse_sent = popped.job.sse_headers_sent;
+                            if let Some(mut s) = popped.job.claim_stream() {
+                                if !sse_sent {
+                                    send_openai_error(
+                                        &mut s,
+                                        "400 Bad Request",
+                                        "invalid_request_error",
+                                        &err_msg,
+                                    );
+                                }
+                            } else {
+                                live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                    };
+                    let need_pg = prompt_ids.len().div_ceil(KV_PAGE_TOKENS).max(1);
+                    if prompt_ids.len() + 32 > max_cb_tokens || need_pg + 2 > kv_pool.free_count() {
+                        queue.push_front(popped.job);
+                        break;
+                    }
+                    let sse_sent = popped.job.sse_headers_sent;
+                    let q_wait_ms = popped.queue_wait.as_secs_f64() * 1000.0;
+                    let Some(stream) = popped.job.claim_stream() else {
+                        live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    let Some(slot) = alloc_free_ring_slot(&mut used_ring_mask, ring_slots) else {
+                        break;
+                    };
+                    let Some(mut pages) = kv_pool.alloc_pages(need_pg) else {
+                        used_ring_mask &= !(1u64 << slot);
+                        break;
+                    };
+                    engine.zero_ring_slot(slot);
+                    let wd_stats = engine.poll_swap_watchdog();
+                    match CbActiveReq::new_admitted_openai(
+                        stream,
+                        sse_sent,
+                        meta,
+                        prompt_ids,
+                        params,
+                        q_wait_ms,
+                        slot,
+                        pages.clone(),
+                        max_cb_tokens,
+                        wd_stats,
+                    ) {
+                        Ok(req) => active.push(req),
+                        Err(_) => {
+                            used_ring_mask &= !(1u64 << slot);
+                            kv_pool.free_pages(&mut pages);
+                            live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                InferenceJobPayload::UiStream(req_ref) => {
+                    let prompt_ids = engine
+                        .tokenizer
+                        .encode_chat_prompt(&req_ref.prompt, &req_ref.reasoning_effort);
+                    let need_pg = prompt_ids.len().div_ceil(KV_PAGE_TOKENS).max(1);
+                    if prompt_ids.is_empty()
+                        || prompt_ids.len() + 32 > max_cb_tokens
+                        || need_pg + 2 > kv_pool.free_count()
+                    {
+                        queue.push_front(popped.job);
+                        break;
+                    }
+                    let sse_sent = popped.job.sse_headers_sent;
+                    let q_wait_ms = popped.queue_wait.as_secs_f64() * 1000.0;
+                    let Some(stream) = popped.job.claim_stream() else {
+                        live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    let Some(slot) = alloc_free_ring_slot(&mut used_ring_mask, ring_slots) else {
+                        break;
+                    };
+                    let Some(mut pages) = kv_pool.alloc_pages(need_pg) else {
+                        used_ring_mask &= !(1u64 << slot);
+                        break;
+                    };
+                    engine.zero_ring_slot(slot);
+                    let wd_stats = engine.poll_swap_watchdog();
+                    let InferenceJobPayload::UiStream(req_owned) = popped.job.payload else {
+                        unreachable!();
+                    };
+                    match CbActiveReq::new_admitted_ui(
+                        stream,
+                        sse_sent,
+                        engine,
+                        req_owned,
+                        prompt_ids,
+                        q_wait_ms,
+                        slot,
+                        pages.clone(),
+                        max_cb_tokens,
+                        wd_stats,
+                    ) {
+                        Ok(cb_req) => active.push(cb_req),
+                        Err(_) => {
+                            used_ring_mask &= !(1u64 << slot);
+                            kv_pool.free_pages(&mut pages);
+                            live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
                 _ => {
                     queue.push_front(popped.job);
                     break;
-                }
-            };
-            let parsed = parse_openai_text_for_cb(body_ref, is_chat, &engine.tokenizer, meta);
-            let (prompt_ids, params) = match parsed {
-                Ok(pair) => pair,
-                Err(err_msg) => {
-                    let sse_sent = popped.job.sse_headers_sent;
-                    if let Some(mut s) = popped.job.claim_stream() {
-                        if !sse_sent {
-                            send_openai_error(
-                                &mut s,
-                                "400 Bad Request",
-                                "invalid_request_error",
-                                &err_msg,
-                            );
-                        }
-                    } else {
-                        live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
-                    }
-                    continue;
-                }
-            };
-            let need_pg = prompt_ids.len().div_ceil(KV_PAGE_TOKENS).max(1);
-            if prompt_ids.len() + 32 > max_cb_tokens || need_pg + 2 > kv_pool.free_count() {
-                // Keep FIFO order intact without dropping or starving — retry once a slot frees KV pages
-                // (or let outer single-user runner handle ultra-long prompts once `active` drains).
-                queue.push_front(popped.job);
-                break;
-            }
-            let sse_sent = popped.job.sse_headers_sent;
-            let q_wait_ms = popped.queue_wait.as_secs_f64() * 1000.0;
-            let Some(stream) = popped.job.claim_stream() else {
-                live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
-                continue;
-            };
-            let Some(slot) = alloc_free_ring_slot(&mut used_ring_mask, ring_slots) else {
-                break;
-            };
-            let Some(mut pages) = kv_pool.alloc_pages(need_pg) else {
-                used_ring_mask &= !(1u64 << slot);
-                break;
-            };
-            engine.zero_ring_slot(slot);
-            let wd_stats = engine.poll_swap_watchdog();
-            match CbActiveReq::new_admitted(
-                stream,
-                sse_sent,
-                meta,
-                prompt_ids,
-                params,
-                q_wait_ms,
-                slot,
-                pages.clone(),
-                max_cb_tokens,
-                wd_stats,
-            ) {
-                Ok(req) => {
-                    active.push(req);
-                }
-                Err(_) => {
-                    used_ring_mask &= !(1u64 << slot);
-                    kv_pool.free_pages(&mut pages);
-                    live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -3448,6 +4475,11 @@ fn run_continuous_batch_session(
         live.cb_active_slots.store(cur_active, Ordering::Relaxed);
         for req in &mut active {
             req.batch_peak_slots = req.batch_peak_slots.max(cur_active);
+        }
+        if cur_active != last_status_refresh_active {
+            last_status_refresh_active = cur_active;
+            let max_ctx = active.iter().map(|r| r.seq_tokens.len()).max().unwrap_or(0);
+            live.update_status_snapshot(build_status_json(engine, meta), max_ctx);
         }
 
         // 1b) Shared-Prefix Zero-Copy Fork across newly admitted requests sharing a leading prefix (`>= 8` tok)!
@@ -3619,19 +4651,18 @@ fn run_continuous_batch_session(
                 chunks_done += 1;
 
                 if is_last {
-                    req.prompt_ms = req.t_prefill_start.elapsed().as_secs_f64() * 1000.0;
-                    req.t_gen_start = Some(Instant::now());
                     let first_tok = engine.sample_cb_slot_with_controls(
                         chunk_len - 1,
                         &[],
-                        req.params.temperature,
+                        req.temperature(),
                         1.0,
                         &mut req.rng_state,
                     );
-                    if req.send_role_chunk_if_needed() {
-                        req.accept_sampled_token(first_tok, &engine.tokenizer, true);
-                    }
+                    req.on_prefill_finished(first_tok, engine);
                 }
+            }
+            if req.needs_prefill() {
+                req.emit_ui_prefill_progress_if_needed(engine);
             }
         }
 
@@ -3694,15 +4725,19 @@ fn run_continuous_batch_session(
             for (slot_t, &req_idx) in dec_indices.iter().enumerate() {
                 let req = &mut active[req_idx];
                 req.seq_tokens.push(specs[slot_t].token_id);
-                let eff_rep = req.topk_guard.effective_rep_penalty(req.params.rep_penalty);
+                let eff_rep = req.topk_guard.effective_rep_penalty(req.rep_penalty());
                 let sampled = engine.sample_cb_slot_with_controls(
                     slot_t,
                     &req.generated,
-                    req.params.temperature,
+                    req.temperature(),
                     eff_rep,
                     &mut req.rng_state,
                 );
-                req.accept_sampled_token(sampled, &engine.tokenizer, false);
+                req.accept_sampled_token(sampled, engine, cur_active, max_slots);
+            }
+            if session_batched_steps % 8 == 1 {
+                let max_ctx = active.iter().map(|r| r.seq_tokens.len()).max().unwrap_or(0);
+                live.update_status_snapshot(build_status_json(engine, meta), max_ctx);
             }
             last_activity_secs.store(now_epoch(), Ordering::Relaxed);
         }
@@ -3713,7 +4748,7 @@ fn run_continuous_batch_session(
             if active[idx].is_finished() {
                 let done_req = active.swap_remove(idx);
                 let ring_slot = done_req.ring_slot;
-                let (mut freed_pages, gen_toks) = done_req.finish_and_send();
+                let (mut freed_pages, gen_toks) = done_req.finish_and_send(engine);
                 kv_pool.free_pages(&mut freed_pages);
                 used_ring_mask &= !(1u64 << ring_slot);
                 session_reqs_completed += 1;
@@ -3823,14 +4858,20 @@ enum InferenceJobPayload {
 }
 
 #[inline]
-fn is_cb_eligible_payload(p: &InferenceJobPayload) -> bool {
-    matches!(
-        p,
+fn is_cb_eligible_payload_for(p: &InferenceJobPayload, rag_off: bool) -> bool {
+    match p {
         InferenceJobPayload::OpenAiChat {
-            has_images: false,
-            ..
-        } | InferenceJobPayload::OpenAiCompletion { .. }
-    )
+            has_images: false, ..
+        }
+        | InferenceJobPayload::OpenAiCompletion { .. } => true,
+        InferenceJobPayload::UiStream(req) => {
+            rag_off
+                && req.images.is_empty()
+                && req.image_decode_err.is_none()
+                && req.niah_tokens == 0
+        }
+        _ => false,
+    }
 }
 
 fn send_rate_limit_429(stream: &mut TcpStream, max_queue: usize) {
@@ -4485,18 +5526,97 @@ pub fn run_telemetry_ui_server(
                 }
             }
             InferenceJobPayload::UiStream(req) => {
-                let Some(mut stream) = claimed_stream else {
+                let Some(stream) = claimed_stream else {
                     live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
                 last_activity_secs.store(now_epoch_secs(), Ordering::Relaxed);
                 live.gpu_busy.store(true, Ordering::Release);
-                let _ = handle_stream_generate(&mut stream, &mut engine, &meta, req, sse_sent);
+                let cb_slots = conc_cfg.cb_max_slots;
+                let rag_off = meta.rag_config.mode == RagMode::Off;
+                let max_cb_tokens =
+                    (engine.kv_slab.hot_ram_pages * KV_PAGE_TOKENS).min(QSA_MAX_SEL_STRIDE);
+                let ui_cb_ok = rag_off
+                    && req.images.is_empty()
+                    && req.image_decode_err.is_none()
+                    && req.niah_tokens == 0;
+                let direct_cb = ui_cb_ok
+                    && cb_slots >= 2
+                    && queue.has_pending_matching(|p| is_cb_eligible_payload_for(p, rag_off));
+                if direct_cb {
+                    let prompt_ids = engine
+                        .tokenizer
+                        .encode_chat_prompt(&req.prompt, &req.reasoning_effort);
+                    if !prompt_ids.is_empty() && prompt_ids.len() + 32 <= max_cb_tokens {
+                        run_continuous_batch_session(
+                            &mut engine,
+                            &mut meta,
+                            &queue,
+                            &live,
+                            &last_activity_secs,
+                            cb_slots,
+                            None,
+                            Some(CbSeed::UiWeb {
+                                stream,
+                                sse_sent,
+                                queue_wait_ms,
+                                req,
+                                prompt_ids,
+                            }),
+                        );
+                        last_prefix_key.clear();
+                    } else {
+                        let _ = handle_stream_generate(
+                            stream,
+                            &mut engine,
+                            &meta,
+                            &live,
+                            req,
+                            sse_sent,
+                            queue_wait_ms,
+                            None,
+                        );
+                        last_prefix_key = prefix_key;
+                        live.completed_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    let promote_arg = if ui_cb_ok && cb_slots >= 2 {
+                        Some((queue.as_ref(), cb_slots))
+                    } else {
+                        None
+                    };
+                    if let Some(promoted) = handle_stream_generate(
+                        stream,
+                        &mut engine,
+                        &meta,
+                        &live,
+                        req,
+                        sse_sent,
+                        queue_wait_ms,
+                        promote_arg,
+                    )
+                    .ok()
+                    .flatten()
+                    {
+                        run_continuous_batch_session(
+                            &mut engine,
+                            &mut meta,
+                            &queue,
+                            &live,
+                            &last_activity_secs,
+                            cb_slots,
+                            Some(promoted),
+                            None,
+                        );
+                        last_prefix_key.clear();
+                    } else {
+                        last_prefix_key = prefix_key;
+                        live.completed_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 last_activity_secs.store(now_epoch_secs(), Ordering::Relaxed);
-                last_prefix_key = prefix_key;
                 let fresh = build_status_json(&engine, &meta);
                 live.update_status_snapshot(fresh, engine.committed_tokens.len());
-                live.completed_requests.fetch_add(1, Ordering::Relaxed);
                 live.gpu_busy.store(false, Ordering::Release);
             }
             InferenceJobPayload::OpenAiChat { body, has_images } => {
@@ -4507,11 +5627,12 @@ pub fn run_telemetry_ui_server(
                 last_activity_secs.store(now_epoch_secs(), Ordering::Relaxed);
                 live.gpu_busy.store(true, Ordering::Release);
                 let cb_slots = conc_cfg.cb_max_slots;
+                let rag_off = meta.rag_config.mode == RagMode::Off;
                 let max_cb_tokens =
                     (engine.kv_slab.hot_ram_pages * KV_PAGE_TOKENS).min(QSA_MAX_SEL_STRIDE);
                 let direct_cb = !has_images
                     && cb_slots >= 2
-                    && queue.has_pending_matching(is_cb_eligible_payload);
+                    && queue.has_pending_matching(|p| is_cb_eligible_payload_for(p, rag_off));
                 if direct_cb {
                     match parse_openai_text_for_cb(&body, true, &engine.tokenizer, &meta) {
                         Ok((prompt_ids, params)) if prompt_ids.len() + 32 <= max_cb_tokens => {
@@ -4523,7 +5644,13 @@ pub fn run_telemetry_ui_server(
                                 &last_activity_secs,
                                 cb_slots,
                                 None,
-                                Some((stream, sse_sent, queue_wait_ms, prompt_ids, params)),
+                                Some(CbSeed::OpenAi {
+                                    stream,
+                                    sse_sent,
+                                    queue_wait_ms,
+                                    prompt_ids,
+                                    params,
+                                }),
                             );
                             last_prefix_key.clear();
                         }
@@ -4595,10 +5722,11 @@ pub fn run_telemetry_ui_server(
                 last_activity_secs.store(now_epoch_secs(), Ordering::Relaxed);
                 live.gpu_busy.store(true, Ordering::Release);
                 let cb_slots = conc_cfg.cb_max_slots;
+                let rag_off = meta.rag_config.mode == RagMode::Off;
                 let max_cb_tokens =
                     (engine.kv_slab.hot_ram_pages * KV_PAGE_TOKENS).min(QSA_MAX_SEL_STRIDE);
-                let direct_cb =
-                    cb_slots >= 2 && queue.has_pending_matching(is_cb_eligible_payload);
+                let direct_cb = cb_slots >= 2
+                    && queue.has_pending_matching(|p| is_cb_eligible_payload_for(p, rag_off));
                 if direct_cb {
                     match parse_openai_text_for_cb(&body, false, &engine.tokenizer, &meta) {
                         Ok((prompt_ids, params)) if prompt_ids.len() + 32 <= max_cb_tokens => {
@@ -4610,7 +5738,13 @@ pub fn run_telemetry_ui_server(
                                 &last_activity_secs,
                                 cb_slots,
                                 None,
-                                Some((stream, sse_sent, queue_wait_ms, prompt_ids, params)),
+                                Some(CbSeed::OpenAi {
+                                    stream,
+                                    sse_sent,
+                                    queue_wait_ms,
+                                    prompt_ids,
+                                    params,
+                                }),
                             );
                             last_prefix_key.clear();
                         }
