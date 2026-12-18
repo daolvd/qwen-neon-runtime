@@ -17,7 +17,7 @@ use crate::io_cache::KV_NUM_TRUNK_QSA;
 
 use super::config::{
     GDN_CONV_SLOT_BYTES, GDN_STATE_SLOT_BYTES, HC_DIM, IDX_HEAD_DIM, IDX_RAW_RING_SLOTS,
-    MTP_KV_SLIDING_CAP, NUM_QSA_TOTAL, PLE_CONV_SLOT_BYTES, QSA_KV_HEADS, RING_SLOTS,
+    MTP_KV_SLIDING_CAP, NUM_QSA_TOTAL, PLE_CONV_SLOT_BYTES, QSA_KV_HEADS,
 };
 use super::layout::{act_off, DECODE_ACT_LAYOUT};
 use super::Qwen4RealEngine;
@@ -380,7 +380,7 @@ impl Qwen4RealEngine {
             )?;
 
             // Active `ring_slot` of 30 GDN recurrent states + 30 conv histories + 1 PLE conv ring
-            let cur_slot = self.ring_slot % RING_SLOTS;
+            let cur_slot = self.ring_slot % self.ring_slots;
             for g in 0..30 {
                 let (s_base, _) = self.gdn_ring_offsets(g);
                 let s_off = s_base + cur_slot * GDN_STATE_SLOT_BYTES;

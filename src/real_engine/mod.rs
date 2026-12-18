@@ -18,6 +18,7 @@
 
 mod async_prefetch;
 pub mod config;
+pub mod continuous_batch;
 pub mod core_cache;
 pub mod expert_cache;
 pub mod expert_predictor;
@@ -62,6 +63,7 @@ pub use config::{
     PLE_CONV_SLOT_BYTES, PREFILL_MAX_BATCH, QSA_HEAD_DIM, QSA_KV_HEADS, QSA_Q_HEADS, QSA_ROPE_DIMS,
     RING_SLOTS, SHORTLIST_VOCAB, TOP_K_EXPERTS, VOCAB_SIZE,
 };
+pub use continuous_batch::{CbKvPagePool, CbTokenSpec, CB_MAX_SLOTS};
 pub use core_cache::CoreCacheConfig;
 pub use expert_cache::{MetalExpertSlabCache, TRANSIENT_BYPASS_SLOTS};
 pub use expert_predictor::ExpertTrajectoryPredictor;
@@ -156,7 +158,11 @@ pub struct Qwen4RealEngine {
     pub allocated_logical_seq: usize, // Currently allocated growable suffix token capacity
     pub allocated_logical_blocks: usize, // Currently allocated Block-4 indexer capacity
     pub allocated_logical_pages: usize, // Currently allocated 16-token page-table capacity
-    pub ring_slot: usize, // 0..RING_SLOTS committed slot in all 30 GDN + 1 PLE rings!
+    pub ring_slots: usize, // Dynamic modular GDN/Conv/PLE ring slots (`9` <=20G, `17` 24-64G, `33` 80G+)
+    pub cb_max_slots: usize, // RAM-scaled Continuous Batching concurrency cap (`1..=32`)
+    pub last_cb_logits_offset: usize, // Active CB logits byte offset in `act_arena`
+    pub last_cb_argmax_offset: usize, // Active CB argmax slots byte offset in `act_arena`
+    pub ring_slot: usize, // 0..ring_slots committed slot in all 30 GDN + 1 PLE rings!
     pub committed_tokens: Vec<u32>,
     pub lookup_drafter: StrataPromptLookupDrafter,
     pub tree_gov: AdaptiveTreeGovernor,

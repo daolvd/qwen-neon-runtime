@@ -37,10 +37,12 @@ inline uint32_t ggml_row_bytes_metal(uint32_t ggml_type, uint32_t n_cols) {
         case 1:  return n_cols * 2u;               // F16
         case 30: return n_cols * 2u;               // BF16
         case 2:  return (n_cols / 32u) * 18u;      // Q4_0
+        case 42: return (n_cols / 64u) * 18u;      // Q2_0
         case 3:  return (n_cols / 32u) * 20u;      // Q4_1
         case 8:  return (n_cols / 32u) * 34u;      // Q8_0
         case 20: return (n_cols / 32u) * 18u;      // IQ4_NL
         case 10: return (n_cols / 256u) * 84u;     // Q2_K
+        case 11: return (n_cols / 256u) * 110u;    // Q3_K
         case 12: return (n_cols / 256u) * 144u;    // Q4_K
         case 13: return (n_cols / 256u) * 176u;    // Q5_K
         case 14: return (n_cols / 256u) * 210u;    // Q6_K
@@ -107,6 +109,22 @@ inline void decode_8_weights_lane(
                 w[2u * j + 0u] = d * float(int8_t(pair & 0xFFu));
                 w[2u * j + 1u] = d * float(int8_t(pair >> 8));
             }
+            break;
+        }
+        case 42: { // Q2_0 (18 B / 64 — 2-byte aligned, 00=-1, 01=0, 10=+1, 11=+2)
+            const uint32_t blk_idx = sb * 4u + (lane >> 3);
+            const uint32_t byte_base = (lane & 7u) * 2u;
+            device const block_q2_0 * blk = (device const block_q2_0 *)(row_ptr + blk_idx * 18u);
+            const float d = float(blk->d);
+            const uint16_t pair = *(device const uint16_t *)(blk->qs + byte_base);
+            w[0] = d * float(int((pair >> 0u)  & 3u) - 1);
+            w[1] = d * float(int((pair >> 2u)  & 3u) - 1);
+            w[2] = d * float(int((pair >> 4u)  & 3u) - 1);
+            w[3] = d * float(int((pair >> 6u)  & 3u) - 1);
+            w[4] = d * float(int((pair >> 8u)  & 3u) - 1);
+            w[5] = d * float(int((pair >> 10u) & 3u) - 1);
+            w[6] = d * float(int((pair >> 12u) & 3u) - 1);
+            w[7] = d * float(int((pair >> 14u) & 3u) - 1);
             break;
         }
         case 2: { // Q4_0 (18 B / 32 — always 2-byte aligned!)
@@ -190,6 +208,31 @@ inline void decode_8_weights_lane(
                 const uint16_t pair = q16[j];
                 w[2u * j + 0u] = dl * float(((pair & 0xFFu) >> shift) & 3u) - ml;
                 w[2u * j + 1u] = dl * float(((pair >> 8)    >> shift) & 3u) - ml;
+            }
+            break;
+        }
+        case 11: { // Q3_K (110 B / 256 — 2-byte aligned, bit-exact with GGML dequantize_row_q3_K!)
+            device const block_q3_K * blk = (device const block_q3_K *)(row_ptr + sb * 110u);
+            const uint32_t half128 = lane >> 4;
+            const uint32_t shift   = ((lane >> 2) & 3u) * 2u;
+            const uint32_t l_in_32 = (lane & 3u) * 8u;
+            const uint32_t q_off   = half128 * 32u + l_in_32;
+            const uint8_t  m_bit   = uint8_t(1u << (lane >> 2));
+            const uint32_t is      = lane >> 1;
+            const uint32_t low4    = (is < 8u) ? (uint32_t(blk->scales[is]) & 0x0Fu)
+                                               : ((uint32_t(blk->scales[is - 8u]) >> 4u) & 0x0Fu);
+            const uint32_t hi2     = (uint32_t(blk->scales[8u + (is & 3u)]) >> (2u * (is >> 2u))) & 0x03u;
+            const float    dl      = float(blk->d) * float(int(low4 | (hi2 << 4u)) - 32);
+            device const uint16_t * q16  = (device const uint16_t *)(blk->qs + q_off);
+            device const uint16_t * hm16 = (device const uint16_t *)(blk->hmask + l_in_32);
+            #pragma unroll
+            for (uint32_t j = 0; j < 4u; ++j) {
+                const uint16_t qp = q16[j];
+                const uint16_t hp = hm16[j];
+                const int q0 = int(((qp & 0xFFu) >> shift) & 3u) - (((hp & 0xFFu) & m_bit) ? 0 : 4);
+                const int q1 = int(((qp >> 8)    >> shift) & 3u) - (((hp >> 8)    & m_bit) ? 0 : 4);
+                w[2u * j + 0u] = dl * float(q0);
+                w[2u * j + 1u] = dl * float(q1);
             }
             break;
         }
@@ -695,32 +738,84 @@ inline void decode_8_weights_half4(
             w1 = dh * half4(half(int8_t(p2 & 0xFFu)), half(int8_t(p2 >> 8)), half(int8_t(p3 & 0xFFu)), half(int8_t(p3 >> 8)));
             break;
         }
+        case 42: { // Q2_0 (18 B / 64 — fast half4 path!)
+            const uint32_t blk_idx = sb * 4u + (lane >> 3);
+            const uint32_t byte_base = (lane & 7u) * 2u;
+            device const block_q2_0 * blk = (device const block_q2_0 *)(row_ptr + blk_idx * 18u);
+            const half dh = blk->d;
+            const uint16_t pair = *(device const uint16_t *)(blk->qs + byte_base);
+            w0 = dh * half4(
+                half(int((pair >> 0u)  & 3u) - 1),
+                half(int((pair >> 2u)  & 3u) - 1),
+                half(int((pair >> 4u)  & 3u) - 1),
+                half(int((pair >> 6u)  & 3u) - 1)
+            );
+            w1 = dh * half4(
+                half(int((pair >> 8u)  & 3u) - 1),
+                half(int((pair >> 10u) & 3u) - 1),
+                half(int((pair >> 12u) & 3u) - 1),
+                half(int((pair >> 14u) & 3u) - 1)
+            );
+            break;
+        }
         case 10: { // Q2_K (84 B / 256)
             device const block_q2_K * blk = (device const block_q2_K *)(row_ptr + sb * 84u);
             const uint32_t half128 = lane >> 4;
             const uint32_t shift   = ((lane >> 2) & 3u) * 2u;
             const uint32_t q_off   = half128 * 32u + (lane & 3u) * 8u;
             const uint8_t  sc      = blk->scales[lane >> 1];
-            const half     dl      = half(float(blk->d) * float(sc & 0x0Fu));
-            const half     ml      = half(float(blk->dmin) * float(sc >> 4));
+            const float    dl      = float(blk->d) * float(sc & 0x0Fu);
+            const float    ml      = float(blk->dmin) * float(sc >> 4);
             device const uint16_t * q16 = (device const uint16_t *)(blk->qs + q_off);
             const uint16_t p0 = q16[0];
             const uint16_t p1 = q16[1];
             const uint16_t p2 = q16[2];
             const uint16_t p3 = q16[3];
-            const half4 qv0 = half4(
-                half(((p0 & 0xFFu) >> shift) & 3u), half(((p0 >> 8) >> shift) & 3u),
-                half(((p1 & 0xFFu) >> shift) & 3u), half(((p1 >> 8) >> shift) & 3u)
+            const float4 qv0 = float4(
+                float(((p0 & 0xFFu) >> shift) & 3u), float(((p0 >> 8) >> shift) & 3u),
+                float(((p1 & 0xFFu) >> shift) & 3u), float(((p1 >> 8) >> shift) & 3u)
             );
-            const half4 qv1 = half4(
-                half(((p2 & 0xFFu) >> shift) & 3u), half(((p2 >> 8) >> shift) & 3u),
-                half(((p3 & 0xFFu) >> shift) & 3u), half(((p3 >> 8) >> shift) & 3u)
+            const float4 qv1 = float4(
+                float(((p2 & 0xFFu) >> shift) & 3u), float(((p2 >> 8) >> shift) & 3u),
+                float(((p3 & 0xFFu) >> shift) & 3u), float(((p3 >> 8) >> shift) & 3u)
             );
-            w0 = fma(half4(dl), qv0, half4(-ml));
-            w1 = fma(half4(dl), qv1, half4(-ml));
+            w0 = half4(fma(float4(dl), qv0, float4(-ml)));
+            w1 = half4(fma(float4(dl), qv1, float4(-ml)));
             break;
         }
-        case 12: { // Q4_K (144 B / 256)
+        case 11: { // Q3_K (110 B / 256 — fast half4 path!)
+            device const block_q3_K * blk = (device const block_q3_K *)(row_ptr + sb * 110u);
+            const uint32_t half128 = lane >> 4;
+            const uint32_t shift   = ((lane >> 2) & 3u) * 2u;
+            const uint32_t l_in_32 = (lane & 3u) * 8u;
+            const uint32_t q_off   = half128 * 32u + l_in_32;
+            const uint8_t  m_bit   = uint8_t(1u << (lane >> 2));
+            const uint32_t is      = lane >> 1;
+            const uint32_t low4    = (is < 8u) ? (uint32_t(blk->scales[is]) & 0x0Fu)
+                                               : ((uint32_t(blk->scales[is - 8u]) >> 4u) & 0x0Fu);
+            const uint32_t hi2     = (uint32_t(blk->scales[8u + (is & 3u)]) >> (2u * (is >> 2u))) & 0x03u;
+            const half     dl      = half(float(blk->d) * float(int(low4 | (hi2 << 4u)) - 32));
+            device const uint16_t * q16  = (device const uint16_t *)(blk->qs + q_off);
+            device const uint16_t * hm16 = (device const uint16_t *)(blk->hmask + l_in_32);
+            const uint16_t qp0 = q16[0], hp0 = hm16[0];
+            const uint16_t qp1 = q16[1], hp1 = hm16[1];
+            const uint16_t qp2 = q16[2], hp2 = hm16[2];
+            const uint16_t qp3 = q16[3], hp3 = hm16[3];
+            w0 = half4(dl) * half4(
+                half(int(((qp0 & 0xFFu) >> shift) & 3u) - (((hp0 & 0xFFu) & m_bit) ? 0 : 4)),
+                half(int(((qp0 >> 8)    >> shift) & 3u) - (((hp0 >> 8)    & m_bit) ? 0 : 4)),
+                half(int(((qp1 & 0xFFu) >> shift) & 3u) - (((hp1 & 0xFFu) & m_bit) ? 0 : 4)),
+                half(int(((qp1 >> 8)    >> shift) & 3u) - (((hp1 >> 8)    & m_bit) ? 0 : 4))
+            );
+            w1 = half4(dl) * half4(
+                half(int(((qp2 & 0xFFu) >> shift) & 3u) - (((hp2 & 0xFFu) & m_bit) ? 0 : 4)),
+                half(int(((qp2 >> 8)    >> shift) & 3u) - (((hp2 >> 8)    & m_bit) ? 0 : 4)),
+                half(int(((qp3 & 0xFFu) >> shift) & 3u) - (((hp3 & 0xFFu) & m_bit) ? 0 : 4)),
+                half(int(((qp3 >> 8)    >> shift) & 3u) - (((hp3 >> 8)    & m_bit) ? 0 : 4))
+            );
+            break;
+        }
+        case 12: { // Q4_K (144 B / 256 — compute dl*q - ml in FP32 to prevent FP16 cancellation!)
             device const block_q4_K * blk = (device const block_q4_K *)(row_ptr + sb * 144u);
             const uint32_t is = lane >> 2;
             const uint32_t chunk64 = is >> 1;
@@ -728,45 +823,45 @@ inline void decode_8_weights_half4(
             const uint32_t q_off = chunk64 * 32u + (lane & 3u) * 8u;
             uint8_t sc, m;
             get_scale_min_k4_metal(is, blk->scales, sc, m);
-            const half dl = half(float(blk->d) * float(sc));
-            const half ml = half(float(blk->dmin) * float(m));
+            const float dl = float(blk->d) * float(sc);
+            const float ml = float(blk->dmin) * float(m);
             device const uint16_t * q16 = (device const uint16_t *)(blk->qs + q_off);
             const uint16_t p0 = q16[0];
             const uint16_t p1 = q16[1];
             const uint16_t p2 = q16[2];
             const uint16_t p3 = q16[3];
-            const half4 qv0 = half4(
-                half(((p0 & 0xFFu) >> shift) & 0x0Fu), half(((p0 >> 8) >> shift) & 0x0Fu),
-                half(((p1 & 0xFFu) >> shift) & 0x0Fu), half(((p1 >> 8) >> shift) & 0x0Fu)
+            const float4 qv0 = float4(
+                float(((p0 & 0xFFu) >> shift) & 0x0Fu), float(((p0 >> 8) >> shift) & 0x0Fu),
+                float(((p1 & 0xFFu) >> shift) & 0x0Fu), float(((p1 >> 8) >> shift) & 0x0Fu)
             );
-            const half4 qv1 = half4(
-                half(((p2 & 0xFFu) >> shift) & 0x0Fu), half(((p2 >> 8) >> shift) & 0x0Fu),
-                half(((p3 & 0xFFu) >> shift) & 0x0Fu), half(((p3 >> 8) >> shift) & 0x0Fu)
+            const float4 qv1 = float4(
+                float(((p2 & 0xFFu) >> shift) & 0x0Fu), float(((p2 >> 8) >> shift) & 0x0Fu),
+                float(((p3 & 0xFFu) >> shift) & 0x0Fu), float(((p3 >> 8) >> shift) & 0x0Fu)
             );
-            w0 = fma(half4(dl), qv0, half4(-ml));
-            w1 = fma(half4(dl), qv1, half4(-ml));
+            w0 = half4(fma(float4(dl), qv0, float4(-ml)));
+            w1 = half4(fma(float4(dl), qv1, float4(-ml)));
             break;
         }
-        case 3: { // Q4_1 (20 B / 32 -> fast half4 path for simdgroup_half8x8 GEMM!)
+        case 3: { // Q4_1 (20 B / 32 -> fast half4 path for simdgroup_half8x8 GEMM, FP32 fma avoids cancellation!)
             const uint32_t blk_idx = sb * 8u + (lane >> 2);
             const uint32_t sub = lane & 3u;
             device const block_q4_1 * blk = (device const block_q4_1 *)(row_ptr + blk_idx * 20u);
-            const half dh = blk->d;
-            const half mh = blk->m;
+            const float df = float(blk->d);
+            const float mf = float(blk->m);
             const uint32_t q_off = (sub & 1u) * 8u;
             const uint32_t shift = (sub >= 2u) ? 4u : 0u;
             device const uint16_t * q16 = (device const uint16_t *)(blk->qs + q_off);
             const uint16_t p0 = q16[0], p1 = q16[1], p2 = q16[2], p3 = q16[3];
-            const half4 qv0 = half4(
-                half(((p0 & 0xFFu) >> shift) & 0x0Fu), half(((p0 >> 8) >> shift) & 0x0Fu),
-                half(((p1 & 0xFFu) >> shift) & 0x0Fu), half(((p1 >> 8) >> shift) & 0x0Fu)
+            const float4 qv0 = float4(
+                float(((p0 & 0xFFu) >> shift) & 0x0Fu), float(((p0 >> 8) >> shift) & 0x0Fu),
+                float(((p1 & 0xFFu) >> shift) & 0x0Fu), float(((p1 >> 8) >> shift) & 0x0Fu)
             );
-            const half4 qv1 = half4(
-                half(((p2 & 0xFFu) >> shift) & 0x0Fu), half(((p2 >> 8) >> shift) & 0x0Fu),
-                half(((p3 & 0xFFu) >> shift) & 0x0Fu), half(((p3 >> 8) >> shift) & 0x0Fu)
+            const float4 qv1 = float4(
+                float(((p2 & 0xFFu) >> shift) & 0x0Fu), float(((p2 >> 8) >> shift) & 0x0Fu),
+                float(((p3 & 0xFFu) >> shift) & 0x0Fu), float(((p3 >> 8) >> shift) & 0x0Fu)
             );
-            w0 = fma(half4(dh), qv0, half4(mh));
-            w1 = fma(half4(dh), qv1, half4(mh));
+            w0 = half4(fma(float4(df), qv0, float4(mf)));
+            w1 = half4(fma(float4(df), qv1, float4(mf)));
             break;
         }
         case 14: { // Q6_K (210 B / 256)

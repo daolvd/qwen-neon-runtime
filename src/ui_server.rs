@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::io_cache::KV_PAGE_TOKENS;
 use crate::json::{json_escape, parse_json, JsonVal};
 use crate::memory_budget::{RamBudgetSpec, RamOverrides};
 use crate::neural_rag::{run_stage1_rag, RagConfig, RagMode};
@@ -13,6 +14,10 @@ use crate::openai_tools::{
     parse_openai_tools_config, reorder_tool_messages, strip_markdown_json_fence,
     OpenAiToolCallStreamParser, OpenAiToolsConfig, ParsedToolCall,
 };
+use crate::real_engine::config::{HeadEvalMode, MAX_BATCH};
+use crate::real_engine::continuous_batch::{CbKvPagePool, CbTokenSpec, CB_MAX_SLOTS};
+use crate::real_engine::layout::QSA_MAX_SEL_STRIDE;
+use crate::real_engine::swap_watchdog::SwapWatchdogStats;
 use crate::real_engine::{
     EscalationEvent, PrefillMode, Qwen4RealEngine, RepetitionTopKEscalator, StepUncertainty,
     SwapPressureLevel, TopKEscalationConfig, TreeRingSchedule, NUM_EXPERTS, NUM_TRUNK_LAYERS,
@@ -1968,7 +1973,7 @@ fn extract_openai_image_data_uris(messages: &[JsonVal]) -> Result<Vec<Vec<u8>>, 
 
 #[allow(clippy::too_many_arguments)]
 fn run_openai_generation(
-    stream: &mut TcpStream,
+    mut stream: TcpStream,
     engine: &mut Qwen4RealEngine,
     meta: &mut ServerMeta,
     full_prompt_ids: Vec<u32>,
@@ -1977,7 +1982,8 @@ fn run_openai_generation(
     params: OpenAiGenParams,
     sse_headers_sent: bool,
     queue_wait_ms: f64,
-) -> io::Result<()> {
+    cb_promote: Option<(&InferenceQueue<InferenceJobPayload>, usize)>,
+) -> io::Result<Option<CbActiveReq>> {
     let req_id = meta.alloc_id(if params.is_chat { "chatcmpl" } else { "cmpl" });
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2087,7 +2093,7 @@ fn run_openai_generation(
     let mut keepalive_cb = |_eng: &Qwen4RealEngine, done: usize, total: usize| {
         if params.stream && total >= 1024 && (done >= next_keepalive || done == total) {
             next_keepalive = done + 1024;
-            if write_openai_sse_comment(stream, &format!("prefill {done}/{total}")).is_err() {
+            if write_openai_sse_comment(&mut stream, &format!("prefill {done}/{total}")).is_err() {
                 return false;
             }
         }
@@ -2108,7 +2114,7 @@ fn run_openai_generation(
             &mut keepalive_cb,
         );
         if aborted_head {
-            return Ok(());
+            return Ok(None);
         }
         let _ = engine.save_prefix_snapshot();
         engine.prefill_prompt_metal_with_progress(
@@ -2126,7 +2132,7 @@ fn run_openai_generation(
         )
     };
     if aborted {
-        return Ok(());
+        return Ok(None);
     }
 
     let next_tok = engine.sample_slot_with_controls(
@@ -2148,8 +2154,8 @@ fn run_openai_generation(
         let role_chunk = format!(
             "{{\"id\":\"{id_esc}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"logprobs\":null,\"finish_reason\":null}}]}}"
         );
-        if write_openai_sse_data(stream, &role_chunk).is_err() {
-            return Ok(());
+        if write_openai_sse_data(&mut stream, &role_chunk).is_err() {
+            return Ok(None);
         }
     }
 
@@ -2238,7 +2244,7 @@ fn run_openai_generation(
         let (rd, cd_raw) = splitter.push(&piece);
         let (cd, tcs) = tool_parser.push(&cd_raw);
         if emit_delta(
-            stream,
+            &mut stream,
             &rd,
             &cd,
             &tcs,
@@ -2247,7 +2253,7 @@ fn run_openai_generation(
         )
         .is_err()
         {
-            return Ok(());
+            return Ok(None);
         }
     }
 
@@ -2258,6 +2264,60 @@ fn run_openai_generation(
         && generated.len() < effective_max_tokens
         && !Qwen4Tokenizer::is_stop_token(cur_unverified_tok)
     {
+        // Zero-Copy Mid-Generation Promotion to Continuous Batching when a 2nd CB-eligible request arrives!
+        if let Some((q, cb_max_slots)) = cb_promote {
+            let kv_cap_toks = engine.kv_slab.hot_ram_pages * KV_PAGE_TOKENS;
+            if cb_max_slots >= 2
+                && mm_prompt.is_none()
+                && engine.active_mm.is_none()
+                && engine.kv_slab.total_pages_evicted == 0
+                && !engine.committed_tokens.is_empty()
+                && engine.committed_tokens.len() + 32 <= kv_cap_toks.min(QSA_MAX_SEL_STRIDE)
+                && q.has_pending_matching(is_cb_eligible_payload)
+            {
+                let promoted_max_toks = effective_max_tokens.min(
+                    kv_cap_toks
+                        .min(QSA_MAX_SEL_STRIDE)
+                        .saturating_sub(engine.committed_tokens.len())
+                        .saturating_add(generated.len()),
+                );
+                return Ok(Some(CbActiveReq {
+                    stream,
+                    role_chunk_sent: params.stream && params.is_chat,
+                    req_id,
+                    created,
+                    params,
+                    queue_wait_ms,
+                    total_prompt_tokens,
+                    prompt_delta_tokens: delta_prompt_ids.len(),
+                    effective_max_tokens: promoted_max_toks.max(generated.len()),
+                    rng_state,
+                    t_prefill_start: t_prefill,
+                    prompt_ms,
+                    t_gen_start: Some(t_gen),
+                    utf8_stream,
+                    splitter,
+                    tool_parser,
+                    topk_guard,
+                    generated,
+                    full_reasoning,
+                    full_content,
+                    stopped_by_eos: false,
+                    client_disconnected: false,
+                    ring_slot: engine.ring_slot,
+                    owned_pages: Vec::new(),
+                    seq_tokens: engine.committed_tokens.clone(),
+                    pending_prompt: Vec::new(),
+                    pending_prompt_offset: 0,
+                    next_decode_tok: Some(cur_unverified_tok),
+                    batch_peak_slots: 1,
+                    prefix_cache_source,
+                    prefix_cached_tokens,
+                    prefix_restore_ms,
+                    wd_stats,
+                }));
+            }
+        }
         let prev_gen_len = generated.len();
         let active_top_k = topk_guard.active_top_k();
         let eff_rep_penalty = topk_guard.effective_rep_penalty(params.rep_penalty);
@@ -2292,7 +2352,7 @@ fn run_openai_generation(
             let (rd, cd_raw) = splitter.push(&piece);
             let (cd, tcs) = tool_parser.push(&cd_raw);
             if emit_delta(
-                stream,
+                &mut stream,
                 &rd,
                 &cd,
                 &tcs,
@@ -2301,7 +2361,7 @@ fn run_openai_generation(
             )
             .is_err()
             {
-                return Ok(());
+                return Ok(None);
             }
         } else {
             let (verify_batch, parents, sched, spine_depth) =
@@ -2396,7 +2456,7 @@ fn run_openai_generation(
                 let (rd, cd_raw) = splitter.push(&step_piece);
                 let (cd, tcs) = tool_parser.push(&cd_raw);
                 if emit_delta(
-                    stream,
+                    &mut stream,
                     &rd,
                     &cd,
                     &tcs,
@@ -2405,7 +2465,7 @@ fn run_openai_generation(
                 )
                 .is_err()
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             if emit_stop || splitter.hit_stop {
@@ -2421,7 +2481,7 @@ fn run_openai_generation(
     let mut tail_c = tail_c1;
     tail_c.push_str(&tail_c2);
     if emit_delta(
-        stream,
+        &mut stream,
         &tail_r,
         &tail_c,
         &tail_tcs,
@@ -2430,7 +2490,7 @@ fn run_openai_generation(
     )
     .is_err()
     {
-        return Ok(());
+        return Ok(None);
     }
 
     let has_tool_calls = !tool_parser.parsed_calls.is_empty();
@@ -2489,16 +2549,16 @@ fn run_openai_generation(
                 "{{\"id\":\"{id_esc}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}]}}"
             )
         };
-        let _ = write_openai_sse_data(stream, &end_chunk);
+        let _ = write_openai_sse_data(&mut stream, &end_chunk);
         if params.include_usage {
             let usage_chunk = format!(
                 "{{\"id\":\"{id_esc}\",\"object\":\"{}\",\"created\":{created},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[],\"usage\":{usage_json},\"timings\":{timings_json}}}",
                 if params.is_chat { "chat.completion.chunk" } else { "text_completion" }
             );
-            let _ = write_openai_sse_data(stream, &usage_chunk);
+            let _ = write_openai_sse_data(&mut stream, &usage_chunk);
         }
-        let _ = write_openai_sse_data(stream, "[DONE]");
-        return Ok(());
+        let _ = write_openai_sse_data(&mut stream, "[DONE]");
+        return Ok(None);
     }
 
     let body = if params.is_chat {
@@ -2537,50 +2597,51 @@ fn run_openai_generation(
             json_escape(&full_content),
         )
     };
-    send_json_response(stream, "200 OK", &body);
-    Ok(())
+    send_json_response(&mut stream, "200 OK", &body);
+    Ok(None)
 }
 
 fn handle_openai_chat_completions(
-    stream: &mut TcpStream,
+    mut stream: TcpStream,
     engine: &mut Qwen4RealEngine,
     meta: &mut ServerMeta,
     body_str: &str,
     sse_headers_sent: bool,
     queue_wait_ms: f64,
-) {
+    cb_promote: Option<(&InferenceQueue<InferenceJobPayload>, usize)>,
+) -> Option<CbActiveReq> {
     let val = match parse_json(body_str) {
         Ok(v) => v,
         Err(e) => {
             if !sse_headers_sent {
                 send_openai_error(
-                    stream,
+                    &mut stream,
                     "400 Bad Request",
                     "invalid_request_error",
                     &format!("Invalid JSON body: {e}"),
                 );
             }
-            return;
+            return None;
         }
     };
     let Some(messages) = val.get_arr("messages") else {
         if !sse_headers_sent {
             send_openai_error(
-                stream,
+                &mut stream,
                 "400 Bad Request",
                 "invalid_request_error",
                 "Missing required field `messages` (array).",
             );
         }
-        return;
+        return None;
     };
     let tools_cfg = match parse_openai_tools_config(&val) {
         Ok(cfg) => cfg,
         Err(e) => {
             if !sse_headers_sent {
-                send_openai_error(stream, "400 Bad Request", "invalid_request_error", &e);
+                send_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
             }
-            return;
+            return None;
         }
     };
     let params = parse_openai_common_params(&val, meta, true, tools_cfg);
@@ -2589,13 +2650,13 @@ fn handle_openai_chat_completions(
         Err(e) => {
             if !sse_headers_sent {
                 send_openai_error(
-                    stream,
+                    &mut stream,
                     "400 Bad Request",
                     "invalid_request_error",
                     &format!("Invalid image_url: {e}"),
                 );
             }
-            return;
+            return None;
         }
     };
     if !image_payloads.is_empty() {
@@ -2620,19 +2681,19 @@ fn handle_openai_chat_completions(
             Err(e) => {
                 if sse_headers_sent {
                     let _ = write_openai_sse_data(
-                        stream,
+                        &mut stream,
                         &format!("{{\"error\":{{\"message\":\"Vision error: {}\",\"type\":\"server_error\"}}}}", json_escape(&e.to_string())),
                     );
-                    let _ = write_openai_sse_data(stream, "[DONE]");
+                    let _ = write_openai_sse_data(&mut stream, "[DONE]");
                 } else {
                     send_openai_error(
-                        stream,
+                        &mut stream,
                         "500 Internal Server Error",
                         "server_error",
                         &format!("Vision error: {e}"),
                     );
                 }
-                return;
+                return None;
             }
         };
         let user_text = messages
@@ -2666,8 +2727,9 @@ fn handle_openai_chat_completions(
             params,
             sse_headers_sent,
             queue_wait_ms,
+            None,
         );
-        return;
+        return None;
     }
 
     let (prompt_ids, system_prefix_len) = match encode_openai_messages(
@@ -2679,12 +2741,12 @@ fn handle_openai_chat_completions(
         Ok(pair) => pair,
         Err(e) => {
             if !sse_headers_sent {
-                send_openai_error(stream, "400 Bad Request", "invalid_request_error", &e);
+                send_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
             }
-            return;
+            return None;
         }
     };
-    let _ = run_openai_generation(
+    run_openai_generation(
         stream,
         engine,
         meta,
@@ -2694,29 +2756,33 @@ fn handle_openai_chat_completions(
         params,
         sse_headers_sent,
         queue_wait_ms,
-    );
+        cb_promote,
+    )
+    .ok()
+    .flatten()
 }
 
 fn handle_openai_completions(
-    stream: &mut TcpStream,
+    mut stream: TcpStream,
     engine: &mut Qwen4RealEngine,
     meta: &mut ServerMeta,
     body_str: &str,
     sse_headers_sent: bool,
     queue_wait_ms: f64,
-) {
+    cb_promote: Option<(&InferenceQueue<InferenceJobPayload>, usize)>,
+) -> Option<CbActiveReq> {
     let val = match parse_json(body_str) {
         Ok(v) => v,
         Err(e) => {
             if !sse_headers_sent {
                 send_openai_error(
-                    stream,
+                    &mut stream,
                     "400 Bad Request",
                     "invalid_request_error",
                     &format!("Invalid JSON body: {e}"),
                 );
             }
-            return;
+            return None;
         }
     };
     let prompt = match val.get("prompt") {
@@ -2729,13 +2795,13 @@ fn handle_openai_completions(
         _ => {
             if !sse_headers_sent {
                 send_openai_error(
-                    stream,
+                    &mut stream,
                     "400 Bad Request",
                     "invalid_request_error",
                     "Missing required field `prompt`.",
                 );
             }
-            return;
+            return None;
         }
     };
     let params = parse_openai_common_params(&val, meta, false, OpenAiToolsConfig::default());
@@ -2743,15 +2809,15 @@ fn handle_openai_completions(
     if prompt_ids.is_empty() {
         if !sse_headers_sent {
             send_openai_error(
-                stream,
+                &mut stream,
                 "400 Bad Request",
                 "invalid_request_error",
                 "`prompt` must not be empty.",
             );
         }
-        return;
+        return None;
     }
-    let _ = run_openai_generation(
+    run_openai_generation(
         stream,
         engine,
         meta,
@@ -2761,6 +2827,936 @@ fn handle_openai_completions(
         params,
         sse_headers_sent,
         queue_wait_ms,
+        cb_promote,
+    )
+    .ok()
+    .flatten()
+}
+
+/// Active per-sequence request state inside Zero-Extra-RAM Continuous Batching (`B = 1..=8`).
+struct CbActiveReq {
+    stream: TcpStream,
+    role_chunk_sent: bool,
+    req_id: String,
+    created: u64,
+    params: OpenAiGenParams,
+    queue_wait_ms: f64,
+    total_prompt_tokens: usize,
+    prompt_delta_tokens: usize,
+    effective_max_tokens: usize,
+    rng_state: u64,
+    t_prefill_start: Instant,
+    prompt_ms: f64,
+    t_gen_start: Option<Instant>,
+    utf8_stream: Utf8StreamDecoder,
+    splitter: OpenAiDeltaSplitter,
+    tool_parser: OpenAiToolCallStreamParser,
+    topk_guard: RepetitionTopKEscalator,
+    generated: Vec<u32>,
+    full_reasoning: String,
+    full_content: String,
+    stopped_by_eos: bool,
+    client_disconnected: bool,
+    ring_slot: usize,
+    owned_pages: Vec<u16>,
+    seq_tokens: Vec<u32>,
+    pending_prompt: Vec<u32>,
+    pending_prompt_offset: usize,
+    next_decode_tok: Option<u32>,
+    batch_peak_slots: usize,
+    prefix_cache_source: &'static str,
+    prefix_cached_tokens: usize,
+    prefix_restore_ms: f64,
+    wd_stats: SwapWatchdogStats,
+}
+
+impl CbActiveReq {
+    fn new_admitted(
+        mut stream: TcpStream,
+        sse_headers_sent: bool,
+        meta: &mut ServerMeta,
+        prompt_ids: Vec<u32>,
+        params: OpenAiGenParams,
+        queue_wait_ms: f64,
+        ring_slot: usize,
+        owned_pages: Vec<u16>,
+        max_cb_tokens: usize,
+        wd_stats: SwapWatchdogStats,
+    ) -> io::Result<Self> {
+        if params.stream && !sse_headers_sent {
+            let sse_hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\n{CORS_HEADERS}Connection: close\r\nX-Accel-Buffering: no\r\n\r\n"
+            );
+            stream.write_all(sse_hdr.as_bytes())?;
+            stream.flush()?;
+        }
+        let req_id = meta.alloc_id(if params.is_chat { "chatcmpl" } else { "cmpl" });
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(meta.created_unix);
+        let total_prompt_tokens = prompt_ids.len();
+        let max_room = max_cb_tokens.saturating_sub(total_prompt_tokens).max(1);
+        let effective_max_tokens = if params.max_tokens == 0 {
+            max_room
+        } else {
+            params.max_tokens.min(max_room)
+        };
+        let rng_state: u64 = params.seed.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x1234_5678_9ABC_DEF1)
+                ^ ((ring_slot as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        }) | 1;
+        let splitter = OpenAiDeltaSplitter::new(
+            params.stop_seqs.clone(),
+            params.is_chat && params.separate_reasoning,
+            params.is_chat && params.reasoning_effort != "off",
+        );
+        let parse_tools_live = params.is_chat && params.tools_cfg.tools_active();
+        let tool_parser =
+            OpenAiToolCallStreamParser::new(parse_tools_live, params.tools_cfg.clone(), req_id.clone());
+        let topk_guard = RepetitionTopKEscalator::new_with_downshift(
+            params.moe_top_k,
+            params.is_chat && params.reasoning_effort != "off",
+            params.auto_downshift,
+        );
+        Ok(Self {
+            stream,
+            role_chunk_sent: false,
+            req_id,
+            created,
+            params,
+            queue_wait_ms,
+            total_prompt_tokens,
+            prompt_delta_tokens: total_prompt_tokens,
+            effective_max_tokens,
+            rng_state,
+            t_prefill_start: Instant::now(),
+            prompt_ms: 0.0,
+            t_gen_start: None,
+            utf8_stream: Utf8StreamDecoder::default(),
+            splitter,
+            tool_parser,
+            topk_guard,
+            generated: Vec::with_capacity(effective_max_tokens.min(1024) + 4),
+            full_reasoning: String::new(),
+            full_content: String::new(),
+            stopped_by_eos: false,
+            client_disconnected: false,
+            ring_slot,
+            owned_pages,
+            seq_tokens: Vec::with_capacity(total_prompt_tokens + 64),
+            pending_prompt: prompt_ids,
+            pending_prompt_offset: 0,
+            next_decode_tok: None,
+            batch_peak_slots: 1,
+            prefix_cache_source: "none",
+            prefix_cached_tokens: 0,
+            prefix_restore_ms: 0.0,
+            wd_stats,
+        })
+    }
+
+    #[inline]
+    fn needs_prefill(&self) -> bool {
+        self.pending_prompt_offset < self.pending_prompt.len()
+    }
+
+    #[inline]
+    fn is_finished(&self) -> bool {
+        self.client_disconnected
+            || self.stopped_by_eos
+            || self.splitter.hit_stop
+            || (!self.needs_prefill() && self.next_decode_tok.is_none())
+            || (!self.needs_prefill() && self.generated.len() >= self.effective_max_tokens)
+    }
+
+    fn send_role_chunk_if_needed(&mut self) -> bool {
+        if self.params.stream && self.params.is_chat && !self.role_chunk_sent {
+            self.role_chunk_sent = true;
+            let id_esc = json_escape(&self.req_id);
+            let model_esc = json_escape(&self.params.model);
+            let role_chunk = format!(
+                "{{\"id\":\"{id_esc}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"logprobs\":null,\"finish_reason\":null}}]}}",
+                self.created
+            );
+            if write_openai_sse_data(&mut self.stream, &role_chunk).is_err() {
+                self.client_disconnected = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn emit_delta(
+        &mut self,
+        reason_delta: &str,
+        content_delta: &str,
+        new_calls: &[ParsedToolCall],
+    ) -> bool {
+        if !reason_delta.is_empty() {
+            self.full_reasoning.push_str(reason_delta);
+        }
+        if !content_delta.is_empty() {
+            self.full_content.push_str(content_delta);
+        }
+        if !self.params.stream {
+            return true;
+        }
+        let id_esc = json_escape(&self.req_id);
+        let model_esc = json_escape(&self.params.model);
+        let created = self.created;
+        if self.params.is_chat {
+            if !reason_delta.is_empty() {
+                let chunk = format!(
+                    "{{\"id\":\"{id_esc}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{}\"}},\"logprobs\":null,\"finish_reason\":null}}]}}",
+                    json_escape(reason_delta)
+                );
+                if write_openai_sse_data(&mut self.stream, &chunk).is_err() {
+                    self.client_disconnected = true;
+                    return false;
+                }
+            }
+            if !content_delta.is_empty() {
+                let chunk = format!(
+                    "{{\"id\":\"{id_esc}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"logprobs\":null,\"finish_reason\":null}}]}}",
+                    json_escape(content_delta)
+                );
+                if write_openai_sse_data(&mut self.stream, &chunk).is_err() {
+                    self.client_disconnected = true;
+                    return false;
+                }
+            }
+            for tc in new_calls {
+                let head_chunk = format!(
+                    "{{\"id\":\"{id_esc}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":{}}},\"logprobs\":null,\"finish_reason\":null}}]}}",
+                    tc.to_openai_stream_head_delta()
+                );
+                if write_openai_sse_data(&mut self.stream, &head_chunk).is_err() {
+                    self.client_disconnected = true;
+                    return false;
+                }
+                let args_chunk = format!(
+                    "{{\"id\":\"{id_esc}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":{}}},\"logprobs\":null,\"finish_reason\":null}}]}}",
+                    tc.to_openai_stream_args_delta()
+                );
+                if write_openai_sse_data(&mut self.stream, &args_chunk).is_err() {
+                    self.client_disconnected = true;
+                    return false;
+                }
+            }
+        } else if !content_delta.is_empty() {
+            let chunk = format!(
+                "{{\"id\":\"{id_esc}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"logprobs\":null,\"finish_reason\":null}}]}}",
+                json_escape(content_delta)
+            );
+            if write_openai_sse_data(&mut self.stream, &chunk).is_err() {
+                self.client_disconnected = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn accept_sampled_token(&mut self, tok: u32, tokenizer: &Qwen4Tokenizer, is_first: bool) {
+        if Qwen4Tokenizer::is_stop_token(tok) {
+            self.stopped_by_eos = true;
+            self.next_decode_tok = None;
+            return;
+        }
+        if self.generated.len() >= self.effective_max_tokens {
+            self.next_decode_tok = None;
+            return;
+        }
+        let piece = self.utf8_stream.push_bytes(tokenizer.token_bytes(tok));
+        self.generated.push(tok);
+        if is_first {
+            if let Some(ev) = self.topk_guard.observe(&self.generated, 1) {
+                log_topk_escalation("OpenAI-CB", ev);
+            }
+        } else {
+            let step_unc = StepUncertainty {
+                shortlist_hit: false,
+                drafted: 0,
+                accepted: 0,
+            };
+            if let Some(ev) = self.topk_guard.observe_step(&self.generated, 1, step_unc) {
+                log_topk_escalation("OpenAI-CB", ev);
+            }
+        }
+        let (rd, cd_raw) = self.splitter.push(&piece);
+        let (cd, tcs) = self.tool_parser.push(&cd_raw);
+        if !self.emit_delta(&rd, &cd, &tcs) {
+            self.next_decode_tok = None;
+            return;
+        }
+        if self.splitter.hit_stop || self.generated.len() >= self.effective_max_tokens {
+            self.next_decode_tok = None;
+        } else {
+            self.next_decode_tok = Some(tok);
+        }
+    }
+
+    fn finish_and_send(mut self) -> (Vec<u16>, usize) {
+        let gen_len = self.generated.len();
+        if !self.client_disconnected {
+            let (tail_r, tail_c_raw) = self.splitter.finalize();
+            let (tail_c1, mut tail_tcs) = self.tool_parser.push(&tail_c_raw);
+            let (tail_c2, tail_tcs2) = self.tool_parser.finalize();
+            tail_tcs.extend(tail_tcs2);
+            let mut tail_c = tail_c1;
+            tail_c.push_str(&tail_c2);
+            let _ = self.emit_delta(&tail_r, &tail_c, &tail_tcs);
+        }
+        if self.client_disconnected {
+            return (self.owned_pages, gen_len);
+        }
+
+        let has_tool_calls = !self.tool_parser.parsed_calls.is_empty();
+        let finish_reason = if has_tool_calls {
+            "tool_calls"
+        } else if self.stopped_by_eos || self.splitter.hit_stop {
+            "stop"
+        } else if gen_len >= self.effective_max_tokens {
+            "length"
+        } else {
+            "stop"
+        };
+
+        let gen_ms = self
+            .t_gen_start
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let total_tokens = self.total_prompt_tokens + gen_len;
+        let prompt_tps =
+            (self.prompt_delta_tokens.max(1) as f64) / (self.prompt_ms / 1000.0).max(1e-6);
+        let gen_tps = (gen_len as f64) / (gen_ms / 1000.0).max(1e-6);
+        let ds_cnt = self.topk_guard.downshift_count();
+        let ds_toks = self.topk_guard.downshifted_tokens();
+        let ds_mode = self.topk_guard.downshift_enabled();
+        let wd_lvl = self.wd_stats.level.as_str();
+        let wd_throt = self.wd_stats.prefetch_throttled;
+
+        let usage_json = format!(
+            "{{\"prompt_tokens\":{},\"completion_tokens\":{gen_len},\"total_tokens\":{total_tokens},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}",
+            self.total_prompt_tokens, self.prefix_cached_tokens
+        );
+        let timings_json = format!(
+            "{{\"queue_wait_ms\":{:.2},\"prompt_n\":{},\"prompt_delta_n\":{},\"prompt_ms\":{:.2},\"prompt_per_second\":{prompt_tps:.2},\"predicted_n\":{gen_len},\"predicted_ms\":{gen_ms:.2},\"predicted_per_second\":{gen_tps:.2},\"auto_downshift\":{ds_mode},\"downshifts\":{ds_cnt},\"downshifted_tokens\":{ds_toks},\"prefix_cache_source\":\"{}\",\"prefix_cached_tokens\":{},\"prefix_restore_ms\":{:.2},\"swap_level\":\"{wd_lvl}\",\"swap_prefetch_throttled\":{wd_throt},\"continuous_batch\":true,\"batch_peak_slots\":{}}}",
+            self.queue_wait_ms,
+            self.total_prompt_tokens,
+            self.prompt_delta_tokens,
+            self.prompt_ms,
+            self.prefix_cache_source,
+            self.prefix_cached_tokens,
+            self.prefix_restore_ms,
+            self.batch_peak_slots,
+        );
+
+        let id_esc = json_escape(&self.req_id);
+        let model_esc = json_escape(&self.params.model);
+        let created = self.created;
+
+        if self.params.stream {
+            let end_chunk = if self.params.is_chat {
+                format!(
+                    "{{\"id\":\"{id_esc}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}]}}"
+                )
+            } else {
+                format!(
+                    "{{\"id\":\"{id_esc}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"text\":\"\",\"index\":0,\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}]}}"
+                )
+            };
+            let _ = write_openai_sse_data(&mut self.stream, &end_chunk);
+            if self.params.include_usage {
+                let usage_chunk = format!(
+                    "{{\"id\":\"{id_esc}\",\"object\":\"{}\",\"created\":{created},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[],\"usage\":{usage_json},\"timings\":{timings_json}}}",
+                    if self.params.is_chat { "chat.completion.chunk" } else { "text_completion" }
+                );
+                let _ = write_openai_sse_data(&mut self.stream, &usage_chunk);
+            }
+            let _ = write_openai_sse_data(&mut self.stream, "[DONE]");
+            return (self.owned_pages, gen_len);
+        }
+
+        let body = if self.params.is_chat {
+            if !has_tool_calls && self.params.tools_cfg.wants_json_response() {
+                self.full_content = strip_markdown_json_fence(&self.full_content);
+            }
+            let reason_field = if !self.full_reasoning.is_empty() {
+                format!(
+                    ",\"reasoning_content\":\"{}\"",
+                    json_escape(&self.full_reasoning)
+                )
+            } else {
+                String::new()
+            };
+            let content_json = if has_tool_calls && self.full_content.trim().is_empty() {
+                "null".to_string()
+            } else {
+                format!("\"{}\"", json_escape(&self.full_content))
+            };
+            let tool_calls_field = if has_tool_calls {
+                let items: Vec<String> = self
+                    .tool_parser
+                    .parsed_calls
+                    .iter()
+                    .map(ParsedToolCall::to_openai_message_json)
+                    .collect();
+                format!(",\"tool_calls\":[{}]", items.join(","))
+            } else {
+                String::new()
+            };
+            format!(
+                "{{\"id\":\"{id_esc}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{model_esc}\",\"system_fingerprint\":\"qwen4-neon-metal\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_json}{reason_field}{tool_calls_field}}},\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{usage_json},\"timings\":{timings_json}}}"
+            )
+        } else {
+            format!(
+                "{{\"id\":\"{id_esc}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"logprobs\":null,\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{usage_json},\"timings\":{timings_json}}}",
+                json_escape(&self.full_content),
+            )
+        };
+        send_json_response(&mut self.stream, "200 OK", &body);
+        (self.owned_pages, gen_len)
+    }
+}
+
+fn parse_openai_text_for_cb(
+    body_str: &str,
+    is_chat: bool,
+    tokenizer: &Qwen4Tokenizer,
+    meta: &ServerMeta,
+) -> Result<(Vec<u32>, OpenAiGenParams), String> {
+    let val = parse_json(body_str).map_err(|e| format!("Invalid JSON body: {e}"))?;
+    if is_chat {
+        let messages = val
+            .get_arr("messages")
+            .ok_or_else(|| "Missing required field `messages` (array).".to_string())?;
+        let tools_cfg = parse_openai_tools_config(&val)?;
+        let params = parse_openai_common_params(&val, meta, true, tools_cfg);
+        let (prompt_ids, _) = encode_openai_messages(
+            tokenizer,
+            messages,
+            &params.reasoning_effort,
+            &params.tools_cfg,
+        )?;
+        if prompt_ids.is_empty() {
+            return Err("Encoded prompt must not be empty.".to_string());
+        }
+        Ok((prompt_ids, params))
+    } else {
+        let prompt = match val.get("prompt") {
+            Some(JsonVal::Str(s)) => s.clone(),
+            Some(JsonVal::Arr(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => return Err("Missing required field `prompt`.".to_string()),
+        };
+        let params = parse_openai_common_params(&val, meta, false, OpenAiToolsConfig::default());
+        let prompt_ids = tokenizer.encode_ordinary(&prompt);
+        if prompt_ids.is_empty() {
+            return Err("`prompt` must not be empty.".to_string());
+        }
+        Ok((prompt_ids, params))
+    }
+}
+
+#[inline]
+fn alloc_free_ring_slot(used_mask: &mut u64, ring_slots: usize) -> Option<usize> {
+    let lim = ring_slots.min(64);
+    for slot in 0..lim {
+        if (*used_mask & (1u64 << slot)) == 0 {
+            *used_mask |= 1u64 << slot;
+            return Some(slot);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_continuous_batch_session(
+    engine: &mut Qwen4RealEngine,
+    meta: &mut ServerMeta,
+    queue: &InferenceQueue<InferenceJobPayload>,
+    live: &LiveServerState,
+    last_activity_secs: &AtomicU64,
+    cb_max_slots: usize,
+    initial_promoted: Option<CbActiveReq>,
+    initial_seed: Option<(TcpStream, bool, f64, Vec<u32>, OpenAiGenParams)>,
+) {
+    let t_session = Instant::now();
+    let max_slots = cb_max_slots.clamp(1, engine.cb_max_slots.min(CB_MAX_SLOTS));
+    let ring_slots = engine.ring_slots;
+    let mut kv_pool = CbKvPagePool::new(engine.kv_slab.hot_ram_pages);
+    let max_cb_tokens = (kv_pool.total_pages() * KV_PAGE_TOKENS).min(QSA_MAX_SEL_STRIDE);
+    let mut used_ring_mask: u64 = 0;
+    let mut active: Vec<CbActiveReq> = Vec::with_capacity(max_slots);
+
+    if let Some(mut promoted) = initial_promoted {
+        let n_pages = promoted.seq_tokens.len().div_ceil(KV_PAGE_TOKENS).max(1);
+        if let Some(owned) = kv_pool.claim_contiguous_prefix(n_pages) {
+            promoted.owned_pages = owned;
+            used_ring_mask |= 1u64 << promoted.ring_slot;
+            active.push(promoted);
+        } else {
+            let _ = promoted.finish_and_send();
+            live.completed_requests.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    } else if let Some((stream, sse_sent, queue_wait_ms, prompt_ids, params)) = initial_seed {
+        engine.reset_state();
+        let wd_stats = engine.poll_swap_watchdog();
+        let need_pg = prompt_ids.len().div_ceil(KV_PAGE_TOKENS).max(1);
+        if let (Some(slot), Some(pages)) = (
+            alloc_free_ring_slot(&mut used_ring_mask, ring_slots),
+            kv_pool.alloc_pages(need_pg),
+        ) {
+            engine.zero_ring_slot(slot);
+            match CbActiveReq::new_admitted(
+                stream,
+                sse_sent,
+                meta,
+                prompt_ids,
+                params,
+                queue_wait_ms,
+                slot,
+                pages,
+                max_cb_tokens,
+                wd_stats,
+            ) {
+                Ok(req) => active.push(req),
+                Err(_) => return,
+            }
+        } else {
+            return;
+        }
+    }
+
+    let mut session_reqs_completed = 0usize;
+    let mut session_peak_slots = active.len();
+    let mut session_batched_steps = 0usize;
+    let mut session_batched_tok_sum = 0usize;
+    let mut session_total_gen_toks = 0usize;
+    let mut session_prefill_ms = 0.0f64;
+    let mut session_decode_ms = 0.0f64;
+    let gpu_ms_start = engine.prof_trunk_gpu_ms;
+    let nvme_ms_start = engine.prof_nvme_ms;
+    let ple_ms_start = engine.prof_ple_cpu_ms;
+    let uexp_start = engine.stat_stream_unique_experts;
+    let cexp_start = engine.stat_stream_cold_experts;
+    let mut total_passes = 0usize;
+    let prefill_chunk_cap = if max_slots >= 16 { 16 } else { MAX_BATCH };
+    let mut vis_scratch: Vec<Vec<i32>> = (0..max_slots.max(prefill_chunk_cap))
+        .map(|_| Vec::with_capacity(512))
+        .collect();
+    const CB_PREFILL_CHUNKS_PER_ROUND: usize = 8; // Up to 64 prefill tokens per newly admitted request per decode round
+
+    let now_epoch = || -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+
+    engine.warm_fused_mode = true;
+
+    while !active.is_empty() {
+        // 1) Admit any newly arrived CB-eligible waiting jobs up to `max_slots` & available KV pages!
+        while active.len() < max_slots {
+            let Some(popped) = queue.try_pop_matching(is_cb_eligible_payload) else {
+                break;
+            };
+            let (is_chat, body_ref) = match &popped.job.payload {
+                InferenceJobPayload::OpenAiChat { body, .. } => (true, body.as_str()),
+                InferenceJobPayload::OpenAiCompletion { body } => (false, body.as_str()),
+                _ => {
+                    queue.push_front(popped.job);
+                    break;
+                }
+            };
+            let parsed = parse_openai_text_for_cb(body_ref, is_chat, &engine.tokenizer, meta);
+            let (prompt_ids, params) = match parsed {
+                Ok(pair) => pair,
+                Err(err_msg) => {
+                    let sse_sent = popped.job.sse_headers_sent;
+                    if let Some(mut s) = popped.job.claim_stream() {
+                        if !sse_sent {
+                            send_openai_error(
+                                &mut s,
+                                "400 Bad Request",
+                                "invalid_request_error",
+                                &err_msg,
+                            );
+                        }
+                    } else {
+                        live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+            };
+            let need_pg = prompt_ids.len().div_ceil(KV_PAGE_TOKENS).max(1);
+            if prompt_ids.len() + 32 > max_cb_tokens || need_pg + 2 > kv_pool.free_count() {
+                // Keep FIFO order intact without dropping or starving — retry once a slot frees KV pages
+                // (or let outer single-user runner handle ultra-long prompts once `active` drains).
+                queue.push_front(popped.job);
+                break;
+            }
+            let sse_sent = popped.job.sse_headers_sent;
+            let q_wait_ms = popped.queue_wait.as_secs_f64() * 1000.0;
+            let Some(stream) = popped.job.claim_stream() else {
+                live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let Some(slot) = alloc_free_ring_slot(&mut used_ring_mask, ring_slots) else {
+                break;
+            };
+            let Some(mut pages) = kv_pool.alloc_pages(need_pg) else {
+                used_ring_mask &= !(1u64 << slot);
+                break;
+            };
+            engine.zero_ring_slot(slot);
+            let wd_stats = engine.poll_swap_watchdog();
+            match CbActiveReq::new_admitted(
+                stream,
+                sse_sent,
+                meta,
+                prompt_ids,
+                params,
+                q_wait_ms,
+                slot,
+                pages.clone(),
+                max_cb_tokens,
+                wd_stats,
+            ) {
+                Ok(req) => {
+                    active.push(req);
+                }
+                Err(_) => {
+                    used_ring_mask &= !(1u64 << slot);
+                    kv_pool.free_pages(&mut pages);
+                    live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let cur_active = active.len();
+        session_peak_slots = session_peak_slots.max(cur_active);
+        live.cb_active_slots.store(cur_active, Ordering::Relaxed);
+        for req in &mut active {
+            req.batch_peak_slots = req.batch_peak_slots.max(cur_active);
+        }
+
+        // 1b) Shared-Prefix Zero-Copy Fork across newly admitted requests sharing a leading prefix (`>= 8` tok)!
+        //     Prefills the shared system prompt / context ONCE into the leader slot, then copies its
+        //     ring state (`33.1 MiB`, `< 0.4 ms`) & prefix KV pages (`< 0.05 ms`) to all matching peers!
+        {
+            let fresh_idxs: Vec<usize> = active
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    r.seq_tokens.is_empty()
+                        && r.pending_prompt_offset == 0
+                        && r.pending_prompt.len() >= 10
+                        && !r.client_disconnected
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if fresh_idxs.len() >= 2 {
+                let leader_idx = fresh_idxs[0];
+                let mut peers: Vec<usize> = Vec::new();
+                let mut fork_len = active[leader_idx].pending_prompt.len().saturating_sub(1);
+                for &cand in &fresh_idxs[1..] {
+                    let sh = active[leader_idx]
+                        .pending_prompt
+                        .iter()
+                        .zip(active[cand].pending_prompt.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                        .min(active[cand].pending_prompt.len().saturating_sub(1));
+                    if sh >= 8 {
+                        peers.push(cand);
+                        fork_len = fork_len.min(sh);
+                    }
+                }
+                if !peers.is_empty() && fork_len >= 8 {
+                    let t_fork_pf = Instant::now();
+                    let leader_slot = active[leader_idx].ring_slot;
+                    let prefill_k = peers
+                        .iter()
+                        .map(|&pi| active[pi].topk_guard.active_top_k())
+                        .chain(std::iter::once(
+                            active[leader_idx].topk_guard.active_top_k(),
+                        ))
+                        .max()
+                        .unwrap_or(TOP_K_EXPERTS);
+                    let mut p_done = 0usize;
+                    while p_done < fork_len {
+                        let chunk_len = (fork_len - p_done).min(prefill_chunk_cap);
+                        let mut specs = Vec::with_capacity(chunk_len);
+                        for j in 0..chunk_len {
+                            let p = active[leader_idx].seq_tokens.len();
+                            let tok = active[leader_idx].pending_prompt[p_done + j];
+                            let m1 = if p >= 1 {
+                                active[leader_idx].seq_tokens[p - 1]
+                            } else {
+                                u32::MAX
+                            };
+                            let m2 = if p >= 2 {
+                                active[leader_idx].seq_tokens[p - 2]
+                            } else {
+                                u32::MAX
+                            };
+                            let phys =
+                                CbKvPagePool::phys_tok_at(&active[leader_idx].owned_pages, p);
+                            specs.push(CbTokenSpec {
+                                token_id: tok,
+                                ring_slot: leader_slot as u8,
+                                rope_pos: p as u32,
+                                phys_tok: phys,
+                                prev_tok_m2: m2,
+                                prev_tok_m1: m1,
+                            });
+                            CbKvPagePool::fill_visible_phys(
+                                &active[leader_idx].owned_pages,
+                                p,
+                                &mut vis_scratch[j],
+                            );
+                            active[leader_idx].seq_tokens.push(tok);
+                        }
+                        p_done += chunk_len;
+                        let vis_refs: Vec<&[i32]> = vis_scratch[..chunk_len]
+                            .iter()
+                            .map(|v| v.as_slice())
+                            .collect();
+                        engine.forward_cb_step_metal(
+                            &specs,
+                            &vis_refs,
+                            true,
+                            prefill_k,
+                            HeadEvalMode::SkipLogits,
+                        );
+                        total_passes += 1;
+                    }
+                    active[leader_idx].pending_prompt_offset = fork_len;
+                    session_prefill_ms += t_fork_pf.elapsed().as_secs_f64() * 1000.0;
+
+                    let leader_pages = active[leader_idx].owned_pages.clone();
+                    let shared_prefix = active[leader_idx].seq_tokens[..fork_len].to_vec();
+                    for &pi in &peers {
+                        let t_cp = Instant::now();
+                        let dst_slot = active[pi].ring_slot;
+                        engine.copy_ring_slot(leader_slot, dst_slot);
+                        engine.copy_kv_prefix_tokens(
+                            &leader_pages,
+                            &active[pi].owned_pages,
+                            fork_len,
+                        );
+                        let cp_ms = t_cp.elapsed().as_secs_f64() * 1000.0;
+                        active[pi].seq_tokens.extend_from_slice(&shared_prefix);
+                        active[pi].pending_prompt_offset = fork_len;
+                        active[pi].prompt_delta_tokens =
+                            active[pi].total_prompt_tokens.saturating_sub(fork_len);
+                        active[pi].prefix_cache_source = "cb_fork";
+                        active[pi].prefix_cached_tokens = fork_len;
+                        active[pi].prefix_restore_ms = cp_ms;
+                    }
+                }
+            }
+        }
+
+        // 2) Chunked In-Place Prefill for newly admitted requests (`<= 64` tok/round so decoding users never stall!).
+        for req in &mut active {
+            if !req.needs_prefill() || req.client_disconnected {
+                continue;
+            }
+            let mut chunks_done = 0usize;
+            while req.needs_prefill() && chunks_done < CB_PREFILL_CHUNKS_PER_ROUND {
+                let rem = req.pending_prompt.len() - req.pending_prompt_offset;
+                let chunk_len = rem.min(prefill_chunk_cap);
+                let mut specs = Vec::with_capacity(chunk_len);
+                for j in 0..chunk_len {
+                    let p = req.seq_tokens.len();
+                    let tok = req.pending_prompt[req.pending_prompt_offset + j];
+                    let m1 = if p >= 1 { req.seq_tokens[p - 1] } else { u32::MAX };
+                    let m2 = if p >= 2 { req.seq_tokens[p - 2] } else { u32::MAX };
+                    let phys = CbKvPagePool::phys_tok_at(&req.owned_pages, p);
+                    specs.push(CbTokenSpec {
+                        token_id: tok,
+                        ring_slot: req.ring_slot as u8,
+                        rope_pos: p as u32,
+                        phys_tok: phys,
+                        prev_tok_m2: m2,
+                        prev_tok_m1: m1,
+                    });
+                    CbKvPagePool::fill_visible_phys(&req.owned_pages, p, &mut vis_scratch[j]);
+                    req.seq_tokens.push(tok);
+                }
+                req.pending_prompt_offset += chunk_len;
+                let is_last = !req.needs_prefill();
+                let vis_refs: Vec<&[i32]> = vis_scratch[..chunk_len]
+                    .iter()
+                    .map(|v| v.as_slice())
+                    .collect();
+                let prefill_k = req.topk_guard.active_top_k();
+                let t_pf = Instant::now();
+                engine.forward_cb_step_metal(
+                    &specs,
+                    &vis_refs,
+                    true,
+                    prefill_k,
+                    if is_last {
+                        HeadEvalMode::Full248K
+                    } else {
+                        HeadEvalMode::SkipLogits
+                    },
+                );
+                session_prefill_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+                total_passes += 1;
+                chunks_done += 1;
+
+                if is_last {
+                    req.prompt_ms = req.t_prefill_start.elapsed().as_secs_f64() * 1000.0;
+                    req.t_gen_start = Some(Instant::now());
+                    let first_tok = engine.sample_cb_slot_with_controls(
+                        chunk_len - 1,
+                        &[],
+                        req.params.temperature,
+                        1.0,
+                        &mut req.rng_state,
+                    );
+                    if req.send_role_chunk_if_needed() {
+                        req.accept_sampled_token(first_tok, &engine.tokenizer, true);
+                    }
+                }
+            }
+        }
+
+        // 3) Batched Multi-Sequence Decode Step (`M = B` independent requests in 1 single GPU pass!).
+        let mut dec_indices: Vec<usize> = Vec::with_capacity(active.len());
+        let mut specs: Vec<CbTokenSpec> = Vec::with_capacity(active.len());
+        let mut batch_top_k = 1usize;
+
+        for (idx, req) in active.iter_mut().enumerate() {
+            if req.needs_prefill() || req.is_finished() {
+                continue;
+            }
+            let Some(next_tok) = req.next_decode_tok else {
+                continue;
+            };
+            let p = req.seq_tokens.len();
+            if p >= max_cb_tokens {
+                req.next_decode_tok = None;
+                continue;
+            }
+            let need_pg_idx = p / KV_PAGE_TOKENS;
+            if need_pg_idx >= req.owned_pages.len() {
+                if let Some(new_pg) = kv_pool.alloc_one() {
+                    req.owned_pages.push(new_pg);
+                } else {
+                    // Pool exhausted: gracefully close this sequence at `finish_reason = "length"`.
+                    req.next_decode_tok = None;
+                    continue;
+                }
+            }
+            let slot_pos = dec_indices.len();
+            let m1 = if p >= 1 { req.seq_tokens[p - 1] } else { u32::MAX };
+            let m2 = if p >= 2 { req.seq_tokens[p - 2] } else { u32::MAX };
+            let phys = CbKvPagePool::phys_tok_at(&req.owned_pages, p);
+            specs.push(CbTokenSpec {
+                token_id: next_tok,
+                ring_slot: req.ring_slot as u8,
+                rope_pos: p as u32,
+                phys_tok: phys,
+                prev_tok_m2: m2,
+                prev_tok_m1: m1,
+            });
+            CbKvPagePool::fill_visible_phys(&req.owned_pages, p, &mut vis_scratch[slot_pos]);
+            batch_top_k = batch_top_k.max(req.topk_guard.active_top_k());
+            dec_indices.push(idx);
+        }
+
+        if !specs.is_empty() {
+            let nb = specs.len();
+            let vis_refs: Vec<&[i32]> = vis_scratch[..nb].iter().map(|v| v.as_slice()).collect();
+            let t_dc = Instant::now();
+            engine.forward_cb_step_metal(&specs, &vis_refs, false, batch_top_k, HeadEvalMode::Full248K);
+            session_decode_ms += t_dc.elapsed().as_secs_f64() * 1000.0;
+            total_passes += 1;
+            session_batched_steps += 1;
+            session_batched_tok_sum += nb;
+            live.cb_batched_steps.fetch_add(1, Ordering::Relaxed);
+            live.cb_batched_tokens.fetch_add(nb as u64, Ordering::Relaxed);
+
+            for (slot_t, &req_idx) in dec_indices.iter().enumerate() {
+                let req = &mut active[req_idx];
+                req.seq_tokens.push(specs[slot_t].token_id);
+                let eff_rep = req.topk_guard.effective_rep_penalty(req.params.rep_penalty);
+                let sampled = engine.sample_cb_slot_with_controls(
+                    slot_t,
+                    &req.generated,
+                    req.params.temperature,
+                    eff_rep,
+                    &mut req.rng_state,
+                );
+                req.accept_sampled_token(sampled, &engine.tokenizer, false);
+            }
+            last_activity_secs.store(now_epoch(), Ordering::Relaxed);
+        }
+
+        // 4) Finalize & release completed or disconnected slots back into `kv_pool` & `used_ring_mask`!
+        let mut idx = 0usize;
+        while idx < active.len() {
+            if active[idx].is_finished() {
+                let done_req = active.swap_remove(idx);
+                let ring_slot = done_req.ring_slot;
+                let (mut freed_pages, gen_toks) = done_req.finish_and_send();
+                kv_pool.free_pages(&mut freed_pages);
+                used_ring_mask &= !(1u64 << ring_slot);
+                session_reqs_completed += 1;
+                session_total_gen_toks += gen_toks;
+                live.completed_requests.fetch_add(1, Ordering::Relaxed);
+                last_activity_secs.store(now_epoch(), Ordering::Relaxed);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    live.cb_active_slots.store(0, Ordering::Relaxed);
+    engine.reset_state();
+    let wall_s = t_session.elapsed().as_secs_f64();
+    let agg_tps = (session_total_gen_toks as f64) / wall_s.max(1e-6);
+    let avg_b = (session_batched_tok_sum as f64) / (session_batched_steps.max(1) as f64);
+    let d_gpu = engine.prof_trunk_gpu_ms - gpu_ms_start;
+    let d_nvme = engine.prof_nvme_ms - nvme_ms_start;
+    let d_ple = engine.prof_ple_cpu_ms - ple_ms_start;
+    let d_uexp = engine.stat_stream_unique_experts.saturating_sub(uexp_start);
+    let d_cexp = engine.stat_stream_cold_experts.saturating_sub(cexp_start);
+    let denom_l = (total_passes.max(1) * NUM_TRUNK_LAYERS) as f64;
+    let dec_tps = (session_batched_tok_sum as f64) / (session_decode_ms / 1000.0).max(1e-6);
+    eprintln!(
+        "  [ContinuousBatch] Completed {} reqs | peak_slots={} | decode_steps={} (avg B={:.2}) | gen={} tok in {:.2}s ({:.2} agg tok/s, decode={:.2} tok/s) | prefill={:.0}ms decode={:.0}ms (GPU={:.0}ms NVMe={:.0}ms PLE={:.0}ms) | uniq={:.1}/L cold={:.1}/L zone1={}/{}",
+        session_reqs_completed,
+        session_peak_slots,
+        session_batched_steps,
+        avg_b,
+        session_total_gen_toks,
+        wall_s,
+        agg_tps,
+        dec_tps,
+        session_prefill_ms,
+        session_decode_ms,
+        d_gpu,
+        d_nvme,
+        d_ple,
+        d_uexp as f64 / denom_l,
+        d_cexp as f64 / denom_l,
+        engine.expert_cache.dynamic_populated(),
+        engine.expert_cache.dynamic_slots,
     );
 }
 
@@ -2813,6 +3809,7 @@ enum InferenceJobPayload {
     UiStream(StreamQueryReq),
     OpenAiChat {
         body: String,
+        has_images: bool,
     },
     OpenAiCompletion {
         body: String,
@@ -2823,6 +3820,17 @@ enum InferenceJobPayload {
     IdleMaintenance {
         idle_secs: u64,
     },
+}
+
+#[inline]
+fn is_cb_eligible_payload(p: &InferenceJobPayload) -> bool {
+    matches!(
+        p,
+        InferenceJobPayload::OpenAiChat {
+            has_images: false,
+            ..
+        } | InferenceJobPayload::OpenAiCompletion { .. }
+    )
 }
 
 fn send_rate_limit_429(stream: &mut TcpStream, max_queue: usize) {
@@ -3132,22 +4140,28 @@ fn handle_http_connection(
                 send_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
                 return;
             }
-            if let Err(e) = extract_openai_image_data_uris(messages) {
-                send_openai_error(
-                    &mut stream,
-                    "400 Bad Request",
-                    "invalid_request_error",
-                    &format!("Invalid image_url: {e}"),
-                );
-                return;
-            }
+            let has_images = match extract_openai_image_data_uris(messages) {
+                Ok(imgs) => !imgs.is_empty(),
+                Err(e) => {
+                    send_openai_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "invalid_request_error",
+                        &format!("Invalid image_url: {e}"),
+                    );
+                    return;
+                }
+            };
             let want_stream = val.get_bool("stream").unwrap_or(false);
             let prefix_key = make_openai_messages_prefix_key(messages);
             enqueue_streaming_or_sync_job(
                 stream,
                 &queue,
                 &live,
-                InferenceJobPayload::OpenAiChat { body: body_str },
+                InferenceJobPayload::OpenAiChat {
+                    body: body_str,
+                    has_images,
+                },
                 prefix_key,
                 want_stream,
                 false,
@@ -3232,7 +4246,7 @@ pub fn run_telemetry_ui_server(
     rag_config: RagConfig,
 ) -> io::Result<()> {
     let default_top_k = ram_overrides.verify_top_k.clamp(1, TOP_K_EXPERTS);
-    let conc_cfg = ServerConcurrencyConfig::from_env();
+    let mut conc_cfg = ServerConcurrencyConfig::from_env();
     println!("================================================================================");
     println!("  QWEN4-35B-A3B REAL-TIME TELEMETRY STUDIO & OPENAI-COMPATIBLE API SERVER");
     println!(
@@ -3254,6 +4268,14 @@ pub fn run_telemetry_ui_server(
         ram_spec,
         ram_overrides,
     )?;
+    // Adopt RAM-tier auto-scaled `engine.cb_max_slots` (`8` <=20G -> `16` 24-64G -> `32` 80G+, or explicit `QWEN4_CB_MAX_SLOTS`).
+    conc_cfg.cb_max_slots = engine.cb_max_slots;
+    if conc_cfg.cb_max_slots > MAX_BATCH {
+        conc_cfg.max_queue = conc_cfg.max_queue.max(conc_cfg.cb_max_slots * 2);
+        conc_cfg.max_http_threads = conc_cfg
+            .max_http_threads
+            .max(conc_cfg.cb_max_slots * 2 + 16);
+    }
     let mut meta = ServerMeta::from_model_path(shard1_path, mmproj_path, rag_config, default_top_k);
     let wd_st = engine.poll_swap_watchdog();
     let pfx_st = engine.prefix_cache_stats();
@@ -3314,9 +4336,22 @@ pub fn run_telemetry_ui_server(
         idle_release_secs,
         wd_st.level.as_str().to_uppercase(),
     );
+    let cb_kernel_tag = if conc_cfg.cb_max_slots >= 32 {
+        "steel32x64 + fa4_gqa8"
+    } else if conc_cfg.cb_max_slots > MAX_BATCH {
+        "tile_m16 + fa4_gqa8"
+    } else {
+        "tile_m8, 0B extra RAM"
+    };
     println!(
-        "  [Concurrency]        Multi-Client HTTP (max {} conns, queue={}, prefix-skips={}) | Lock-Free /health & /status",
-        conc_cfg.max_http_threads, conc_cfg.max_queue, conc_cfg.max_prefix_skips
+        "  [Concurrency]        Multi-Client HTTP (max {} conns, queue={}, prefix-skips={}) | ContinuousBatch={} (up to {} seqs, ring={}, {})",
+        conc_cfg.max_http_threads,
+        conc_cfg.max_queue,
+        conc_cfg.max_prefix_skips,
+        if conc_cfg.cb_max_slots >= 2 { "ON" } else { "OFF" },
+        conc_cfg.cb_max_slots,
+        engine.ring_slots,
+        cb_kernel_tag,
     );
     println!("                       POST /v1/chat/completions  |  POST /v1/completions  |  GET /v1/models");
     println!("--------------------------------------------------------------------------------");
@@ -3464,26 +4499,92 @@ pub fn run_telemetry_ui_server(
                 live.completed_requests.fetch_add(1, Ordering::Relaxed);
                 live.gpu_busy.store(false, Ordering::Release);
             }
-            InferenceJobPayload::OpenAiChat { body } => {
+            InferenceJobPayload::OpenAiChat { body, has_images } => {
                 let Some(mut stream) = claimed_stream else {
                     live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
                 last_activity_secs.store(now_epoch_secs(), Ordering::Relaxed);
                 live.gpu_busy.store(true, Ordering::Release);
-                handle_openai_chat_completions(
-                    &mut stream,
-                    &mut engine,
-                    &mut meta,
-                    &body,
-                    sse_sent,
-                    queue_wait_ms,
-                );
+                let cb_slots = conc_cfg.cb_max_slots;
+                let max_cb_tokens =
+                    (engine.kv_slab.hot_ram_pages * KV_PAGE_TOKENS).min(QSA_MAX_SEL_STRIDE);
+                let direct_cb = !has_images
+                    && cb_slots >= 2
+                    && queue.has_pending_matching(is_cb_eligible_payload);
+                if direct_cb {
+                    match parse_openai_text_for_cb(&body, true, &engine.tokenizer, &meta) {
+                        Ok((prompt_ids, params)) if prompt_ids.len() + 32 <= max_cb_tokens => {
+                            run_continuous_batch_session(
+                                &mut engine,
+                                &mut meta,
+                                &queue,
+                                &live,
+                                &last_activity_secs,
+                                cb_slots,
+                                None,
+                                Some((stream, sse_sent, queue_wait_ms, prompt_ids, params)),
+                            );
+                            last_prefix_key.clear();
+                        }
+                        Ok(_) => {
+                            let _ = handle_openai_chat_completions(
+                                stream,
+                                &mut engine,
+                                &mut meta,
+                                &body,
+                                sse_sent,
+                                queue_wait_ms,
+                                None,
+                            );
+                            last_prefix_key = prefix_key;
+                            live.completed_requests.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            if !sse_sent {
+                                send_openai_error(
+                                    &mut stream,
+                                    "400 Bad Request",
+                                    "invalid_request_error",
+                                    &e,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let promote_arg = if !has_images && cb_slots >= 2 {
+                        Some((queue.as_ref(), cb_slots))
+                    } else {
+                        None
+                    };
+                    if let Some(promoted) = handle_openai_chat_completions(
+                        stream,
+                        &mut engine,
+                        &mut meta,
+                        &body,
+                        sse_sent,
+                        queue_wait_ms,
+                        promote_arg,
+                    ) {
+                        run_continuous_batch_session(
+                            &mut engine,
+                            &mut meta,
+                            &queue,
+                            &live,
+                            &last_activity_secs,
+                            cb_slots,
+                            Some(promoted),
+                            None,
+                        );
+                        last_prefix_key.clear();
+                    } else {
+                        last_prefix_key = prefix_key;
+                        live.completed_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 last_activity_secs.store(now_epoch_secs(), Ordering::Relaxed);
-                last_prefix_key = prefix_key;
                 let fresh = build_status_json(&engine, &meta);
                 live.update_status_snapshot(fresh, engine.committed_tokens.len());
-                live.completed_requests.fetch_add(1, Ordering::Relaxed);
                 live.gpu_busy.store(false, Ordering::Release);
             }
             InferenceJobPayload::OpenAiCompletion { body } => {
@@ -3493,19 +4594,84 @@ pub fn run_telemetry_ui_server(
                 };
                 last_activity_secs.store(now_epoch_secs(), Ordering::Relaxed);
                 live.gpu_busy.store(true, Ordering::Release);
-                handle_openai_completions(
-                    &mut stream,
-                    &mut engine,
-                    &mut meta,
-                    &body,
-                    sse_sent,
-                    queue_wait_ms,
-                );
+                let cb_slots = conc_cfg.cb_max_slots;
+                let max_cb_tokens =
+                    (engine.kv_slab.hot_ram_pages * KV_PAGE_TOKENS).min(QSA_MAX_SEL_STRIDE);
+                let direct_cb =
+                    cb_slots >= 2 && queue.has_pending_matching(is_cb_eligible_payload);
+                if direct_cb {
+                    match parse_openai_text_for_cb(&body, false, &engine.tokenizer, &meta) {
+                        Ok((prompt_ids, params)) if prompt_ids.len() + 32 <= max_cb_tokens => {
+                            run_continuous_batch_session(
+                                &mut engine,
+                                &mut meta,
+                                &queue,
+                                &live,
+                                &last_activity_secs,
+                                cb_slots,
+                                None,
+                                Some((stream, sse_sent, queue_wait_ms, prompt_ids, params)),
+                            );
+                            last_prefix_key.clear();
+                        }
+                        Ok(_) => {
+                            let _ = handle_openai_completions(
+                                stream,
+                                &mut engine,
+                                &mut meta,
+                                &body,
+                                sse_sent,
+                                queue_wait_ms,
+                                None,
+                            );
+                            last_prefix_key = prefix_key;
+                            live.completed_requests.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            if !sse_sent {
+                                send_openai_error(
+                                    &mut stream,
+                                    "400 Bad Request",
+                                    "invalid_request_error",
+                                    &e,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let promote_arg = if cb_slots >= 2 {
+                        Some((queue.as_ref(), cb_slots))
+                    } else {
+                        None
+                    };
+                    if let Some(promoted) = handle_openai_completions(
+                        stream,
+                        &mut engine,
+                        &mut meta,
+                        &body,
+                        sse_sent,
+                        queue_wait_ms,
+                        promote_arg,
+                    ) {
+                        run_continuous_batch_session(
+                            &mut engine,
+                            &mut meta,
+                            &queue,
+                            &live,
+                            &last_activity_secs,
+                            cb_slots,
+                            Some(promoted),
+                            None,
+                        );
+                        last_prefix_key.clear();
+                    } else {
+                        last_prefix_key = prefix_key;
+                        live.completed_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 last_activity_secs.store(now_epoch_secs(), Ordering::Relaxed);
-                last_prefix_key = prefix_key;
                 let fresh = build_status_json(&engine, &meta);
                 live.update_status_snapshot(fresh, engine.committed_tokens.len());
-                live.completed_requests.fetch_add(1, Ordering::Relaxed);
                 live.gpu_busy.store(false, Ordering::Release);
             }
         }

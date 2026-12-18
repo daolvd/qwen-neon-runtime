@@ -15,6 +15,7 @@ use crate::gguf::{GgmlType, Q4ExpHeader, PAGE_SIZE};
 use crate::io_cache::{MetalKvSlabCache, PleNgramEngine, KV_NUM_TRUNK_QSA};
 use crate::memory_budget::{
     BudgetSolverPolicy, DrafterMode, MemoryBudgetPlan, ModelGeometry, RamBudgetSpec, RamOverrides,
+    CB_HARD_MAX_SLOTS,
 };
 use crate::metal_backend::{ClusterMissInfo, KvMissInfo, MetalContext, SharedMetalArena};
 use crate::quant_neon::{
@@ -33,7 +34,8 @@ use super::config::{
 };
 use super::expert_cache::{fcntl, pread, MetalExpertSlabCache, F_NOCACHE};
 use super::layout::{
-    act_arena_bytes_for_blocks, act_off, ArenaBuf, ACT_ARENA_SCORES_BASE, POS_THW_LOOKBACK,
+    act_arena_bytes_for_blocks, act_arena_bytes_for_blocks_and_cb, act_off, ArenaBuf,
+    ACT_ARENA_SCORES_BASE, DECODE_ACT_LAYOUT, POS_THW_LOOKBACK,
 };
 use super::markov_preloader::MarkovSubspacePreloader;
 use super::scheduler::AdaptiveTreeGovernor;
@@ -407,6 +409,13 @@ impl Qwen4RealEngine {
         let predictor_path_opt = ram_overrides.predictor_path.clone();
         let ram_overrides = {
             let mut ov = ram_overrides;
+            if ov.cb_max_slots.is_none() {
+                if let Ok(raw) = std::env::var("QWEN4_CB_MAX_SLOTS") {
+                    if let Ok(v) = raw.trim().parse::<usize>() {
+                        ov.cb_max_slots = Some(v.clamp(1, CB_HARD_MAX_SLOTS));
+                    }
+                }
+            }
             if let Some(ref pred_p) = ov.predictor_path {
                 if ov.predictor_ram_bytes == 0 {
                     ov.predictor_ram_bytes =
@@ -553,7 +562,7 @@ impl Qwen4RealEngine {
         let gdn_s_ring_bytes = 30 * RING_SLOTS * GDN_STATE_SLOT_BYTES;
         let gdn_conv_ring_base = align256(gdn_s_ring_base + gdn_s_ring_bytes);
         let gdn_conv_ring_bytes = 30 * RING_SLOTS * GDN_CONV_SLOT_BYTES;
-        let ple_ring_base = align256(gdn_conv_ring_base + gdn_conv_ring_bytes);
+        let _ple_ring_base = align256(gdn_conv_ring_base + gdn_conv_ring_bytes);
         let ple_ring_bytes = RING_SLOTS * PLE_CONV_SLOT_BYTES;
         let kv_cell_bytes = core::mem::size_of::<Int8Group64Head256>();
         let qsa_kv_mtp_bytes = 2 * MTP_KV_SLIDING_CAP * QSA_KV_HEADS * kv_cell_bytes;
@@ -588,6 +597,15 @@ impl Qwen4RealEngine {
             BudgetSolverPolicy::default(),
         );
         budget_plan.print_summary(&device_profile);
+
+        // Apply RAM-scaled ring_slots (`9` <=20G -> `17` 24-64G -> `33` 80G+) to Context Arena geometry!
+        let ring_slots = budget_plan.ring_slots;
+        let cb_max_slots = budget_plan.cb_max_slots;
+        let gdn_s_ring_bytes = 30 * ring_slots * GDN_STATE_SLOT_BYTES;
+        let gdn_conv_ring_base = align256(gdn_s_ring_base + gdn_s_ring_bytes);
+        let gdn_conv_ring_bytes = 30 * ring_slots * GDN_CONV_SLOT_BYTES;
+        let ple_ring_base = align256(gdn_conv_ring_base + gdn_conv_ring_bytes);
+        let ple_ring_bytes = ring_slots * PLE_CONV_SLOT_BYTES;
 
         // 2) Compute exact `core_arena` size for the solved plan (`MTP-Q2` / `MTP-Native` / Lean `DFlash2`!)
         let load_mtp = budget_plan.load_mtp_block && has_mtp_in_gguf;
@@ -1341,8 +1359,10 @@ impl Qwen4RealEngine {
         let allocated_logical_blocks = kv_slab.allocated_logical_blocks;
         let allocated_logical_seq = kv_slab.allocated_logical_tokens();
 
-        let mut act_arena =
-            SharedMetalArena::new(&metal, act_arena_bytes_for_blocks(allocated_logical_blocks));
+        let mut act_arena = SharedMetalArena::new(
+            &metal,
+            act_arena_bytes_for_blocks_and_cb(allocated_logical_blocks, cb_max_slots),
+        );
         // SAFETY: `CLUSTER_MISS_INFO` and `QSA_KV_MISS_INFO` offsets are 256-byte aligned and verified by compile-time layout assertions.
         unsafe {
             let mi = act_arena
@@ -1628,6 +1648,10 @@ impl Qwen4RealEngine {
             allocated_logical_seq,
             allocated_logical_blocks,
             allocated_logical_pages,
+            ring_slots,
+            cb_max_slots,
+            last_cb_logits_offset: DECODE_ACT_LAYOUT.logits_out.offset() as usize,
+            last_cb_argmax_offset: DECODE_ACT_LAYOUT.verify_argmax.offset() as usize,
             ring_slot: 0,
             committed_tokens: Vec::with_capacity(kv_ram_cap),
             lookup_drafter: StrataPromptLookupDrafter::new(),
@@ -1796,8 +1820,8 @@ impl Qwen4RealEngine {
 
     #[inline]
     pub fn gdn_ring_offsets(&self, gdn_idx: usize) -> (usize, usize) {
-        let s_off = self.gdn_s_ring_base + gdn_idx * (RING_SLOTS * GDN_STATE_SLOT_BYTES);
-        let c_off = self.gdn_conv_ring_base + gdn_idx * (RING_SLOTS * GDN_CONV_SLOT_BYTES);
+        let s_off = self.gdn_s_ring_base + gdn_idx * (self.ring_slots * GDN_STATE_SLOT_BYTES);
+        let c_off = self.gdn_conv_ring_base + gdn_idx * (self.ring_slots * GDN_CONV_SLOT_BYTES);
         (s_off, c_off)
     }
 
@@ -1899,7 +1923,7 @@ impl Qwen4RealEngine {
         self.allocated_logical_pages = new_pages;
 
         // 4) Grow `act_arena` tail `qsa_idx_scores` if needed while keeping all fixed offsets unchanged!
-        let req_act_bytes = act_arena_bytes_for_blocks(new_blocks);
+        let req_act_bytes = act_arena_bytes_for_blocks_and_cb(new_blocks, self.cb_max_slots);
         if req_act_bytes > self.act_arena.len() {
             let mut new_act = SharedMetalArena::new(&self.metal, req_act_bytes);
             let copy_len = ACT_ARENA_SCORES_BASE.min(self.act_arena.len());

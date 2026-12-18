@@ -11,6 +11,15 @@ pub struct TreeRingSchedule {
     pub anc_masks_packed: u64, // 8 bits per node `t`: bit `j` = 1 iff node `j <= t` is ancestor of `t`
 }
 
+/// Sentinel `parent_packed` values recognized by `gdn.metal` & `qsa_ple_mtp.metal`:
+/// - `0xFFFF_FFFB`: Continuous Batching multi-sequence pointer mode (`base_slot` = byte offset in `act_arena`
+///   of `uint4[n_batch]` metadata `(rope_pos, phys_tok, ring_slot, 0)`; supports `M = 1..=64` & any `ring_slot`!).
+/// - `0xFFFF_FFFC`: Continuous Batching single-slot in-place linear prefill (`base_slot` = target slot).
+/// - `0xFFFF_FFFD`: Continuous Batching multi-sequence 4-bit packed decode (`base_slot` = 4-bit packed slots `0..7`).
+pub const CB_PARENT_MULTI_SEQ_PTR: u32 = 0xFFFF_FFFB;
+pub const CB_PARENT_PREFILL_INPLACE: u32 = 0xFFFF_FFFC;
+pub const CB_PARENT_MULTI_SEQ_INPLACE: u32 = 0xFFFF_FFFD;
+
 impl TreeRingSchedule {
     /// Standard sequential linear chain `\pi(0) = -1 (0xF), \pi(t) = t - 1`, `depth(t) = t`, `anc(t) = (1 << (t+1)) - 1`.
     pub const fn linear() -> Self {
@@ -20,6 +29,56 @@ impl TreeRingSchedule {
             pos_depths_packed: 0x7654_3210,
             anc_masks_packed: 0xFF7F_3F1F_0F07_0301,
         }
+    }
+
+    /// Continuous Batching in-place linear prefill chunk into a single dedicated `ring_slot` (`0..ring_slots`),
+    /// leaving all other active sequence slots untouched.
+    pub const fn cb_prefill_inplace(ring_slot: usize) -> Self {
+        Self {
+            is_tree: false,
+            parent_packed: CB_PARENT_PREFILL_INPLACE,
+            pos_depths_packed: ring_slot as u32,
+            anc_masks_packed: 0,
+        }
+    }
+
+    /// Continuous Batching multi-sequence decode step (`1..=64` independent sequences, any `ring_slot`!).
+    /// `pos_thw_byte_offset` points to `uint4[n_batch]` `(rope_pos, phys_tok, ring_slot, 0)` inside `act_arena`.
+    pub const fn cb_multi_seq_ptr(pos_thw_byte_offset: u32) -> Self {
+        Self {
+            is_tree: false,
+            parent_packed: CB_PARENT_MULTI_SEQ_PTR,
+            pos_depths_packed: pos_thw_byte_offset,
+            anc_masks_packed: 0,
+        }
+    }
+
+    /// Continuous Batching multi-sequence decode step (`1..=8` independent sequences, 1 token each).
+    /// Packs each token's dedicated `ring_slot` (`0..8`) into 4-bit nibbles of `pos_depths_packed`.
+    pub fn cb_multi_seq(ring_slots: &[u8]) -> Self {
+        assert!(!ring_slots.is_empty() && ring_slots.len() <= 8);
+        let mut packed = 0u32;
+        for (t, &slot) in ring_slots.iter().enumerate() {
+            packed |= ((slot as u32) & 0xFu32) << (t * 4);
+        }
+        Self {
+            is_tree: false,
+            parent_packed: CB_PARENT_MULTI_SEQ_INPLACE,
+            pos_depths_packed: packed,
+            anc_masks_packed: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn is_cb_mode(&self) -> bool {
+        self.parent_packed == CB_PARENT_PREFILL_INPLACE
+            || self.parent_packed == CB_PARENT_MULTI_SEQ_INPLACE
+            || self.parent_packed == CB_PARENT_MULTI_SEQ_PTR
+    }
+
+    #[inline]
+    pub const fn cb_base_slot(&self) -> u32 {
+        self.pos_depths_packed
     }
 
     /// 4-Node Adaptive Tree `[0: anchor, 1: d1_top1, 2: d2_top1, 3: d1_top2]` (`\pi(3) = 0`, `depth(3) = 1`, `anc(3) = 0b1001 = 0x09`).

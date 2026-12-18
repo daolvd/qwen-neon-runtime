@@ -28,13 +28,24 @@ kernel void qwen4_gdn_recurrence_4096(
     device float        * raw_out = (device float        *)(act_arena + p.raw_out_byte_offset);
 
     const float q_scale = 0.08838834764831845f; // 1.0 / sqrt(128.0)
-    const bool linear_commit = (p.parent_packed == 0xFFFFFFFEu);
-    if (linear_commit && p.n_batch > 0u) {
+    const bool linear_commit      = (p.parent_packed == 0xFFFFFFFEu);
+    const bool cb_prefill_inplace = (p.parent_packed == 0xFFFFFFFCu);
+    const bool cb_multi_seq_pack  = (p.parent_packed == 0xFFFFFFFDu);
+    const bool cb_multi_seq_ptr   = (p.parent_packed == 0xFFFFFFFBu);
+    const bool cb_multi_seq       = cb_multi_seq_pack || cb_multi_seq_ptr;
+    const bool linear_chain       = linear_commit || cb_prefill_inplace;
+    if (linear_chain && p.n_batch > 0u) {
         s_vec = float4(s_ring[(p.base_slot % R) * slot_stride_vec4 + row_vec_idx]);
     }
 
     for (uint32_t t = 0; t < p.n_batch; ++t) {
-        if (!linear_commit) {
+        uint32_t cb_slot = 0u;
+        if (cb_multi_seq) {
+            cb_slot = cb_multi_seq_ptr
+                ? ((((device const uint4 *)(act_arena + p.base_slot))[t].z) % R)
+                : (((p.base_slot >> (t * 4u)) & 0xFu) % R);
+            s_vec = float4(s_ring[cb_slot * slot_stride_vec4 + row_vec_idx]);
+        } else if (!linear_chain) {
             const uint32_t p_nib = ring_parent_nibble(p.parent_packed, t);
             // Register chain shortcut: if parent of `t` is `t - 1` (`t > 0 && p_nib == t - 1`), `s_vec` is ALREADY in registers!
             if (t == 0u || p_nib != (t - 1u)) {
@@ -53,7 +64,9 @@ kernel void qwen4_gdn_recurrence_4096(
         const float delta  = (vj - dot_sk) * bet;
         s_vec = fma(float4(delta), k_vec, s_vec);
 
-        if (!linear_commit) {
+        if (cb_multi_seq) {
+            s_ring[cb_slot * slot_stride_vec4 + row_vec_idx] = half4(clamp(s_vec, float4(-65500.0f), float4(65500.0f)));
+        } else if (!linear_chain) {
             const uint32_t out_slot = ring_dst_slot_zr(p.base_slot, R, t);
             s_ring[out_slot * slot_stride_vec4 + row_vec_idx] = half4(clamp(s_vec, float4(-65500.0f), float4(65500.0f)));
         }
@@ -63,8 +76,8 @@ kernel void qwen4_gdn_recurrence_4096(
             raw_out[(t * 32u + vh) * 128u + row_j] = out_j;
         }
     }
-    if (linear_commit && p.n_batch > 0u) {
-        const uint32_t final_slot = (p.base_slot + p.n_batch) % R;
+    if (linear_chain && p.n_batch > 0u) {
+        const uint32_t final_slot = cb_prefill_inplace ? (p.base_slot % R) : ((p.base_slot + p.n_batch) % R);
         s_ring[final_slot * slot_stride_vec4 + row_vec_idx] = half4(clamp(s_vec, float4(-65500.0f), float4(65500.0f)));
     }
 }
@@ -735,8 +748,13 @@ kernel void qwen4_gdn_conv1d_silu(
     device float * v_out      = (device float *)(act_arena + p.v_out_byte_offset);
     device float * z_out      = (device float *)(act_arena + p.z_out_byte_offset);
 
-    const bool linear_commit = (p.parent_packed == 0xFFFFFFFEu);
-    if (linear_commit && p.n_batch > 0u) {
+    const bool linear_commit      = (p.parent_packed == 0xFFFFFFFEu);
+    const bool cb_prefill_inplace = (p.parent_packed == 0xFFFFFFFCu);
+    const bool cb_multi_seq_pack  = (p.parent_packed == 0xFFFFFFFDu);
+    const bool cb_multi_seq_ptr   = (p.parent_packed == 0xFFFFFFFBu);
+    const bool cb_multi_seq       = cb_multi_seq_pack || cb_multi_seq_ptr;
+    const bool linear_chain       = linear_commit || cb_prefill_inplace;
+    if (linear_chain && p.n_batch > 0u) {
         device const float * h_src = conv_ring + (p.base_slot % R) * slot_stride;
         h0 = h_src[0u * 8192u + c];
         h1 = h_src[1u * 8192u + c];
@@ -744,7 +762,16 @@ kernel void qwen4_gdn_conv1d_silu(
     }
 
     for (uint32_t t = 0; t < p.n_batch; ++t) {
-        if (!linear_commit) {
+        uint32_t cb_slot = 0u;
+        if (cb_multi_seq) {
+            cb_slot = cb_multi_seq_ptr
+                ? ((((device const uint4 *)(act_arena + p.base_slot))[t].z) % R)
+                : (((p.base_slot >> (t * 4u)) & 0xFu) % R);
+            device const float * h_src = conv_ring + cb_slot * slot_stride;
+            h0 = h_src[0u * 8192u + c];
+            h1 = h_src[1u * 8192u + c];
+            h2 = h_src[2u * 8192u + c];
+        } else if (!linear_chain) {
             const uint32_t p_nib = ring_parent_nibble(p.parent_packed, t);
             if (t == 0u || p_nib != (t - 1u)) {
                 const uint32_t src_slot = ring_src_slot_zr(p.base_slot, R, p.parent_packed, t);
@@ -768,7 +795,12 @@ kernel void qwen4_gdn_conv1d_silu(
         h0 = h1;
         h1 = h2;
         h2 = x_cur;
-        if (!linear_commit) {
+        if (cb_multi_seq) {
+            device float * snap = conv_ring + cb_slot * slot_stride;
+            snap[0u * 8192u + c] = h0;
+            snap[1u * 8192u + c] = h1;
+            snap[2u * 8192u + c] = h2;
+        } else if (!linear_chain) {
             const uint32_t out_slot = ring_dst_slot_zr(p.base_slot, R, t);
             device float * snap = conv_ring + out_slot * slot_stride;
             snap[0u * 8192u + c] = h0;
@@ -776,8 +808,8 @@ kernel void qwen4_gdn_conv1d_silu(
             snap[2u * 8192u + c] = h2;
         }
     }
-    if (linear_commit && p.n_batch > 0u) {
-        const uint32_t final_slot = (p.base_slot + p.n_batch) % R;
+    if (linear_chain && p.n_batch > 0u) {
+        const uint32_t final_slot = cb_prefill_inplace ? (p.base_slot % R) : ((p.base_slot + p.n_batch) % R);
         device float * snap = conv_ring + final_slot * slot_stride;
         snap[0u * 8192u + c] = h0;
         snap[1u * 8192u + c] = h1;

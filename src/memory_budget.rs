@@ -15,10 +15,20 @@ use crate::io_cache::{
     KV_MAX_LOGICAL_SEQ, KV_NUM_TRUNK_QSA, PLE_BYTES_PER_CACHED_ROW,
 };
 use crate::metal_backend::{DeviceProfile, MacOsMemorySnapshot};
+use crate::real_engine::config::{
+    GDN_CONV_SLOT_BYTES, GDN_STATE_SLOT_BYTES, MAX_BATCH, PLE_CONV_SLOT_BYTES, RING_SLOTS,
+    VOCAB_SIZE,
+};
 use crate::real_engine::{NUM_EXPERTS, NUM_TRUNK_LAYERS, TOP_K_EXPERTS, TRANSIENT_BYPASS_SLOTS};
 
 pub const MIB_U64: u64 = 1024 * 1024;
 pub const GIB_U64: u64 = 1024 * 1024 * 1024;
+
+/// Maximum concurrent Continuous Batching sequences supported across high-RAM Apple Silicon tiers (`32` seqs / `33` ring slots).
+pub const CB_HARD_MAX_SLOTS: usize = 32;
+/// Exact RAM cost per additional modular GDN+Conv+PLE ring slot (`30×1MiB + 30×96KiB + 288KiB = 34.70 MB ≈ 33.09 MiB`).
+pub const CB_BYTES_PER_RING_SLOT: u64 =
+    (30 * GDN_STATE_SLOT_BYTES + 30 * GDN_CONV_SLOT_BYTES + PLE_CONV_SLOT_BYTES) as u64;
 
 /// Bytes of Hot KV Pool per logical token across all 10 trunk QSA layers (`10 * 2(K+V) * 2(KVH) * 272 B = 10,880 B/tok`).
 pub const KV_HOT_BYTES_PER_TOKEN: u64 = (KV_NUM_TRUNK_QSA * 2 * KV_HEADS * KV_CELL_BYTES) as u64;
@@ -315,6 +325,8 @@ pub struct RamOverrides {
     pub dflash_full_vocab: Option<bool>,
     /// Optional cap on parallel NVMe `pread` reader threads (`None` = auto hardware concurrency).
     pub io_threads: Option<usize>,
+    /// Optional explicit override for Continuous Batching max concurrent slots (`1..=32`; `None` = RAM-tier auto-scale).
+    pub cb_max_slots: Option<usize>,
     pub force: bool,
 }
 
@@ -418,11 +430,48 @@ pub struct MemoryBudgetPlan {
     pub expert_bank_splits: Vec<(usize, usize)>,
 
     pub macro_prefill_policy: MacroPrefillPolicy,
+    /// RAM-scaled Continuous Batching concurrency cap (`8` on <=20 GiB -> `16` on 24–64 GiB -> `32` on 80–192 GiB).
+    pub cb_max_slots: usize,
+    /// Allocated modular GDN/Conv/PLE ring slots (`max(9, cb_max_slots + 1)`).
+    pub ring_slots: usize,
+    /// Extra Unified Memory reserved above baseline 9-slot decode (`0 B` whenever `cb_max_slots <= 8`).
+    pub cb_extra_ram_bytes: u64,
     pub estimated_steady_bytes: u64,
     pub estimated_peak_bytes: u64,
 }
 
 impl MemoryBudgetPlan {
+    /// Resolves Continuous Batching max concurrent slots (`1..=32`), modular ring slots (`max(9, slots + 1)`),
+    /// and exact extra Unified Memory above the baseline 9-slot budget (`0 B` whenever `slots <= 8`).
+    pub fn resolve_cb_tier(
+        device: &DeviceProfile,
+        effective_budget_bytes: u64,
+        all_experts_resident: bool,
+        cb_override: Option<usize>,
+    ) -> (usize, usize, u64) {
+        let cb_max_slots = if let Some(ov) = cb_override {
+            ov.clamp(1, CB_HARD_MAX_SLOTS)
+        } else if all_experts_resident
+            && device.sys_total_bytes >= 80 * GIB_U64
+            && effective_budget_bytes >= 24 * GIB_U64
+        {
+            32
+        } else if all_experts_resident
+            || (device.sys_total_bytes >= 22 * GIB_U64 && effective_budget_bytes >= 14 * GIB_U64)
+        {
+            16
+        } else {
+            8
+        };
+        let ring_slots = RING_SLOTS.max(cb_max_slots + 1);
+        let extra_ring = ((ring_slots - RING_SLOTS) as u64) * CB_BYTES_PER_RING_SLOT;
+        let extra_act = if cb_max_slots > MAX_BATCH {
+            ((cb_max_slots * VOCAB_SIZE * 4) as u64).div_ceil(PAGE_SIZE as u64) * (PAGE_SIZE as u64)
+        } else {
+            0
+        };
+        (cb_max_slots, ring_slots, extra_ring + extra_act)
+    }
     /// Exact total bytes required to keep all 40 layers × 256 experts resident in Metal Unified Memory.
     pub fn total_q4exp_bytes_from_strides(layer_strides: &[usize; NUM_TRUNK_LAYERS]) -> u64 {
         layer_strides
@@ -642,8 +691,18 @@ impl MemoryBudgetPlan {
                 dynamic_bytes,
                 device.max_buffer_bytes,
             );
-            let steady =
-                fixed_floor_bytes + kv_hot_bytes + ple_bytes + embd_bytes + expert_budget_bytes;
+            let (cb_max_slots, ring_slots, cb_extra_ram_bytes) = Self::resolve_cb_tier(
+                device,
+                fixed_floor_bytes + kv_hot_bytes + ple_bytes + embd_bytes + expert_budget_bytes,
+                all_experts_resident,
+                overrides.cb_max_slots,
+            );
+            let steady = fixed_floor_bytes
+                + cb_extra_ram_bytes
+                + kv_hot_bytes
+                + ple_bytes
+                + embd_bytes
+                + expert_budget_bytes;
             let peak = steady
                 + macro_prefill_policy
                     .reserve_bytes()
@@ -694,6 +753,9 @@ impl MemoryBudgetPlan {
                 },
                 expert_bank_splits,
                 macro_prefill_policy,
+                cb_max_slots,
+                ring_slots,
+                cb_extra_ram_bytes,
                 estimated_steady_bytes: steady,
                 estimated_peak_bytes: peak,
             };
@@ -724,7 +786,14 @@ impl MemoryBudgetPlan {
                     + (KV_MAX_LOGICAL_SEQ as u64) * KV_HOT_BYTES_PER_TOKEN
                     + MAX_PLE_CACHE_BYTES
                     + (policy.max_embd_rows as u64) * TOK_EMBD_BYTES_PER_ROW
-                    + policy.macro_act_1024_bytes;
+                    + policy.macro_act_1024_bytes
+                    + if device.sys_total_bytes >= 80 * GIB_U64 {
+                        ((33 - RING_SLOTS) as u64) * CB_BYTES_PER_RING_SLOT + 32 * MIB_U64
+                    } else if device.sys_total_bytes >= 22 * GIB_U64 {
+                        ((17 - RING_SLOTS) as u64) * CB_BYTES_PER_RING_SLOT + 16 * MIB_U64
+                    } else {
+                        0
+                    };
                 let base_auto = ((device.recommended_working_set_bytes as f64)
                     * policy.auto_working_set_ratio) as u64;
                 let mut chosen = base_auto.min(model_comfort_cap).min(safe_ceiling_bytes);
@@ -815,15 +884,35 @@ impl MemoryBudgetPlan {
             && effective_budget_bytes >= all_res_min_total
             && overrides.ram_slots.is_none()
         {
+            let (mut cb_max_slots, mut ring_slots, mut cb_extra_ram_bytes) =
+                Self::resolve_cb_tier(device, effective_budget_bytes, true, overrides.cb_max_slots);
+            // Never knock an All-Resident config down to Partial-Resident solely for auto CB expansion.
+            if overrides.cb_max_slots.is_none()
+                && all_res_min_total.saturating_add(cb_extra_ram_bytes) > effective_budget_bytes
+            {
+                cb_max_slots = 8;
+                ring_slots = RING_SLOTS;
+                cb_extra_ram_bytes = 0;
+            }
+            let all_res_floor_cb = all_res_floor + cb_extra_ram_bytes;
             let surplus = effective_budget_bytes
-                .saturating_sub(all_res_floor + total_q4exp_bytes + all_res_ephemeral);
+                .saturating_sub(all_res_floor_cb + total_q4exp_bytes + all_res_ephemeral);
             // Continuous KV Hot scaling up to min(max_context_tokens, 128K)
+            let kv_min_allres = if cb_max_slots >= 32 {
+                32_768
+            } else if cb_max_slots >= 16 {
+                16_384
+            } else {
+                8_192
+            }
+            .min(max_context_tokens);
             let kv_ram_cap = if let Some(ov) = overrides.kv_ram_cap {
                 Self::align_kv_cap(ov, max_context_tokens)
             } else {
                 let kv_budget = ((surplus as f64) * 0.35) as u64;
                 let raw_toks = (kv_budget / KV_HOT_BYTES_PER_TOKEN) as usize;
-                let capped = raw_toks.clamp(8_192, max_context_tokens.min(KV_MAX_LOGICAL_SEQ));
+                let capped =
+                    raw_toks.clamp(kv_min_allres, max_context_tokens.min(KV_MAX_LOGICAL_SEQ));
                 Self::floor_pow2_multiple(capped, 1_024)
             };
             let kv_hot_bytes = (kv_ram_cap as u64) * KV_HOT_BYTES_PER_TOKEN;
@@ -856,7 +945,7 @@ impl MemoryBudgetPlan {
             );
             let macro_prefill_policy =
                 MacroPrefillPolicy::AllResidentZeroStaging { max_batch: 1024 };
-            let steady = all_res_floor
+            let steady = all_res_floor_cb
                 + kv_hot_bytes
                 + ple_cache_bytes
                 + tok_embd_cache_bytes
@@ -886,7 +975,7 @@ impl MemoryBudgetPlan {
                 estimated_core_bytes: all_res_core_bytes,
                 predictor_ram_bytes,
                 rag_ephemeral_reserve_bytes,
-                fixed_floor_bytes: all_res_floor,
+                fixed_floor_bytes: all_res_floor_cb,
                 kv_ram_cap,
                 kv_hot_bytes,
                 kv_spill_policy,
@@ -910,6 +999,9 @@ impl MemoryBudgetPlan {
                 transient_bypass_slots: 0,
                 expert_bank_splits,
                 macro_prefill_policy,
+                cb_max_slots,
+                ring_slots,
+                cb_extra_ram_bytes,
                 estimated_steady_bytes: steady,
                 estimated_peak_bytes: peak,
             };
@@ -959,6 +1051,8 @@ impl MemoryBudgetPlan {
                 .clamp(policy.mtp_min_resident_experts, NUM_EXPERTS);
         }
 
+        let (cb_max_slots, ring_slots, cb_extra_ram_bytes) =
+            Self::resolve_cb_tier(device, effective_budget_bytes, false, overrides.cb_max_slots);
         let estimated_core_bytes = geom.estimated_core_bytes(
             load_mtp_block,
             mtp_use_q2k,
@@ -970,6 +1064,7 @@ impl MemoryBudgetPlan {
             + dflash2_active_bytes
             + act_bytes
             + ctx_base_bytes
+            + cb_extra_ram_bytes
             + runtime_overhead;
         let rem_total = effective_budget_bytes.saturating_sub(fixed_floor_bytes);
 
@@ -1008,12 +1103,17 @@ impl MemoryBudgetPlan {
         // Continuous proportional sizing for KV hot pool, PLE clock cache, and token embedding cache.
         // Exclude `top8_ram_boost_bytes` here so 100% of the `+2 GiB` Top-8 boost goes into `Zone 1` Experts!
         let aux_surplus = steady_surplus.saturating_sub(top8_ram_boost_bytes);
+        let cb_kv_floor = if cb_max_slots > MAX_BATCH {
+            (cb_max_slots * 512).min(max_context_tokens.min(32_768))
+        } else {
+            policy.min_kv_tokens
+        };
         let kv_ram_cap = if let Some(ov) = overrides.kv_ram_cap {
             Self::align_kv_cap(ov, max_context_tokens)
         } else {
             let kv_budget = ((aux_surplus as f64) * policy.kv_hot_share) as u64;
             let raw_toks = (kv_budget / KV_HOT_BYTES_PER_TOKEN) as usize;
-            let clamped = raw_toks.clamp(policy.min_kv_tokens, max_context_tokens.min(32_768));
+            let clamped = raw_toks.clamp(cb_kv_floor, max_context_tokens.min(32_768));
             Self::floor_pow2_multiple(clamped, 1_024)
         };
         let kv_hot_bytes = (kv_ram_cap as u64) * KV_HOT_BYTES_PER_TOKEN;
@@ -1186,6 +1286,9 @@ impl MemoryBudgetPlan {
             transient_bypass_slots,
             expert_bank_splits,
             macro_prefill_policy,
+            cb_max_slots,
+            ring_slots,
+            cb_extra_ram_bytes,
             estimated_steady_bytes: steady,
             estimated_peak_bytes: peak,
         }
@@ -1347,14 +1450,35 @@ impl MemoryBudgetPlan {
         } else {
             String::new()
         };
+        let cb_tier_desc = if self.cb_max_slots >= 32 {
+            format!(
+                "CB {}x (ring {}, +{:.0} MiB, steel32x64)",
+                self.cb_max_slots,
+                self.ring_slots,
+                self.cb_extra_ram_bytes as f64 / MIB_U64 as f64
+            )
+        } else if self.cb_max_slots > MAX_BATCH {
+            format!(
+                "CB {}x (ring {}, +{:.0} MiB, tile_m16)",
+                self.cb_max_slots,
+                self.ring_slots,
+                self.cb_extra_ram_bytes as f64 / MIB_U64 as f64
+            )
+        } else {
+            format!(
+                "CB {}x (ring {}, 0B extra, tile_m8)",
+                self.cb_max_slots, self.ring_slots
+            )
+        };
         println!(
-            "  [RAM Planner]    Budget: req={}{} -> eff={:.2} GiB | Mode: {} | Drafter: {} | Prefill: {}",
+            "  [RAM Planner]    Budget: req={}{} -> eff={:.2} GiB | Mode: {} | Drafter: {} | Prefill: {} | {}",
             self.requested_spec.display_short(),
             boost_tag,
             self.effective_budget_bytes as f64 / GIB_U64 as f64,
             mode_tag,
             drafter_tag,
             self.macro_prefill_policy.label(),
+            cb_tier_desc,
         );
         let kv_backing_desc = match &self.kv_spill_policy {
             KvSpillPolicy::RamCompressedZeroWrite { max_cold_ram_bytes } => format!(
@@ -1800,5 +1924,117 @@ mod tests {
         assert!(p_m1_top8.was_clamped);
         assert!(p_m1_top8.effective_budget_bytes <= p_m1_top8.safe_ceiling_bytes);
         assert!(p_m1_top8.estimated_peak_bytes <= p_m1_top8.effective_budget_bytes);
+    }
+
+    #[test]
+    fn test_cb_auto_scales_slots_with_unified_memory_tiers() {
+        let geom = real_q4km_geometry();
+        let policy = BudgetSolverPolicy::default();
+
+        // 1) 18 GiB M3 Pro Auto -> stays at 8 slots, ring=9, strictly 0 B extra RAM!
+        let d_18 = dev("Apple M3 Pro", 18, 10_230, 13_640, 6, 6);
+        let p_18 = MemoryBudgetPlan::solve(
+            RamBudgetSpec::Auto,
+            RamOverrides {
+                verify_top_k: TOP_K_EXPERTS,
+                ..Default::default()
+            },
+            &d_18,
+            &clean_mem(18, 10),
+            &geom,
+            24 * MIB_U64,
+            293 * MIB_U64,
+            policy,
+        );
+        assert_eq!(p_18.cb_max_slots, 8);
+        assert_eq!(p_18.ring_slots, 9);
+        assert_eq!(p_18.cb_extra_ram_bytes, 0);
+
+        // 2) 24 GiB M4 Pro (16 GiB budget) -> auto-scales to 16 slots (ring=17, tile_m16) + >=8K hot KV!
+        let d_24 = dev("Apple M4 Pro", 24, 16_384, 18_432, 8, 4);
+        let p_24 = MemoryBudgetPlan::solve(
+            RamBudgetSpec::FixedBytes(16 * GIB_U64),
+            RamOverrides::default(),
+            &d_24,
+            &clean_mem(24, 18),
+            &geom,
+            24 * MIB_U64,
+            293 * MIB_U64,
+            policy,
+        );
+        assert_eq!(p_24.cb_max_slots, 16);
+        assert_eq!(p_24.ring_slots, 17);
+        assert!(p_24.cb_extra_ram_bytes > 250 * MIB_U64);
+        assert!(p_24.kv_ram_cap >= 8_192);
+
+        // 3) 64 GiB M4 Max All-Resident on Q4_K_M -> auto-scales to 16 slots (ring=17) + >=16K hot KV!
+        let d_64 = dev("Apple M4 Max 64G", 64, 43_008, 49_152, 12, 4);
+        let p_64 = MemoryBudgetPlan::solve(
+            RamBudgetSpec::Auto,
+            RamOverrides::default(),
+            &d_64,
+            &clean_mem(64, 50),
+            &geom,
+            24 * MIB_U64,
+            293 * MIB_U64,
+            policy,
+        );
+        assert!(p_64.all_experts_resident);
+        assert_eq!(p_64.cb_max_slots, 16);
+        assert_eq!(p_64.ring_slots, 17);
+        assert!(p_64.kv_ram_cap >= 16_384);
+
+        // 3b) 36 GiB M3 Max All-Resident on Q3_K/IQ3_XXS -> auto-scales to 16 slots (ring=17) + >=16K hot KV!
+        let d_36 = dev("Apple M3 Max 36G", 36, 24_576, 27_648, 10, 4);
+        let p_36 = MemoryBudgetPlan::compute(
+            RamBudgetSpec::Auto,
+            RamOverrides::default(),
+            &d_36,
+            &clean_mem(36, 28),
+            &real_iq3_strides(),
+            2468 * MIB_U64,
+            24 * MIB_U64,
+            293 * MIB_U64,
+        );
+        assert!(p_36.all_experts_resident);
+        assert_eq!(p_36.cb_max_slots, 16);
+        assert_eq!(p_36.ring_slots, 17);
+        assert!(p_36.kv_ram_cap >= 16_384);
+
+        // 4) 128 GiB M3/M4 Max/Ultra All-Resident -> auto-scales to 32 slots (ring=33, steel32x64) + >=32K hot KV!
+        let d_128 = dev("Apple M4 Max 128G", 128, 98_304, 98_304, 12, 4);
+        let p_128 = MemoryBudgetPlan::solve(
+            RamBudgetSpec::Auto,
+            RamOverrides::default(),
+            &d_128,
+            &clean_mem(128, 100),
+            &geom,
+            24 * MIB_U64,
+            293 * MIB_U64,
+            policy,
+        );
+        assert!(p_128.all_experts_resident);
+        assert_eq!(p_128.cb_max_slots, 32);
+        assert_eq!(p_128.ring_slots, 33);
+        assert!(p_128.kv_ram_cap >= 32_768);
+
+        // 5) Explicit override (e.g. QWEN4_CB_MAX_SLOTS=16 on 18 GiB) works cleanly!
+        let p_18_ov = MemoryBudgetPlan::solve(
+            RamBudgetSpec::Auto,
+            RamOverrides {
+                verify_top_k: TOP_K_EXPERTS,
+                cb_max_slots: Some(16),
+                ..Default::default()
+            },
+            &d_18,
+            &clean_mem(18, 10),
+            &geom,
+            24 * MIB_U64,
+            293 * MIB_U64,
+            policy,
+        );
+        assert_eq!(p_18_ov.cb_max_slots, 16);
+        assert_eq!(p_18_ov.ring_slots, 17);
+        assert!(p_18_ov.kv_ram_cap >= 8_192);
     }
 }

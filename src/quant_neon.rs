@@ -739,6 +739,19 @@ pub fn dequant_row_f32(gtype: GgmlType, raw: &[u8], out: &mut [f32]) {
                 out[i] = f32::from_bits((bits as u32) << 16);
             }
         }
+        GgmlType::Q2_0 => {
+            let nb = n / 64;
+            for b in 0..nb {
+                let off = b * 18;
+                let d = read_f16_le(raw, off);
+                let dst = &mut out[b * 64..(b + 1) * 64];
+                for j in 0..64 {
+                    let byte = raw[off + 2 + (j >> 2)];
+                    let q = ((byte >> ((j & 3) * 2)) & 0x03) as i32;
+                    dst[j] = d * ((q - 1) as f32);
+                }
+            }
+        }
         GgmlType::Q4_0 => {
             let nb = n / 32;
             for b in 0..nb {
@@ -858,6 +871,43 @@ pub fn dequant_row_f32(gtype: GgmlType, raw: &[u8], out: &mut [f32]) {
                         for l in 0..16 {
                             dst1[l] = dl1 * (((q[l + 16] >> shift) & 3) as f32) - ml1;
                         }
+                    }
+                }
+            }
+        }
+        GgmlType::Q3K => {
+            let nsb = n / 256;
+            for sb in 0..nsb {
+                let base = sb * 110;
+                let hm = &raw[base..base + 32];
+                let qs = &raw[base + 32..base + 96];
+                let sc_raw = &raw[base + 96..base + 108];
+                let d_all = read_f16_le(raw, base + 108);
+                let mut is = 0usize;
+                let mut m: u8 = 1;
+                for h128 in 0..2 {
+                    let q = &qs[h128 * 32..(h128 + 1) * 32];
+                    for j in 0..4 {
+                        let shift = j * 2;
+                        for half16 in 0..2 {
+                            let low4 = if is < 8 {
+                                sc_raw[is] & 0x0F
+                            } else {
+                                (sc_raw[is - 8] >> 4) & 0x0F
+                            };
+                            let hi2 = (sc_raw[8 + (is & 3)] >> (2 * (is >> 2))) & 0x03;
+                            let dl = d_all * (((low4 | (hi2 << 4)) as i32) - 32) as f32;
+                            is += 1;
+                            let dst = &mut out[sb * 256 + h128 * 128 + j * 32 + half16 * 16
+                                ..sb * 256 + h128 * 128 + j * 32 + (half16 + 1) * 16];
+                            for l in 0..16 {
+                                let idx = l + half16 * 16;
+                                let qv = (((q[idx] >> shift) & 3) as i32)
+                                    - if (hm[idx] & m) != 0 { 0 } else { 4 };
+                                dst[l] = dl * (qv as f32);
+                            }
+                        }
+                        m = m.wrapping_shl(1);
                     }
                 }
             }
@@ -1273,6 +1323,7 @@ pub fn dot_quant_row_neon(
         }
         GgmlType::BF16 => dot_bf16_f32_neon(row_bytes, x_f32),
         GgmlType::Q8_0 => dot_q8_0_neon(row_bytes, x_q8),
+        GgmlType::Q2_0 => dot_q2_0_neon(row_bytes, x_q8),
         GgmlType::Q4_0 => dot_q4_0_neon(row_bytes, x_q8),
         GgmlType::Q4_1 => {
             let mut sum = 0.0f32;
@@ -1296,6 +1347,7 @@ pub fn dot_quant_row_neon(
         GgmlType::IQ4NL => dot_iq4_nl_neon(row_bytes, x_q8),
         GgmlType::IQ4XS => dot_iq4_xs_neon(row_bytes, x_q8),
         GgmlType::Q2K => dot_q2_k_neon(row_bytes, x_q8),
+        GgmlType::Q3K => dot_q3_k_neon(row_bytes, x_q8),
         GgmlType::Q4K => dot_q4_k_neon(row_bytes, x_q8),
         GgmlType::Q5K => dot_q5_k_neon(row_bytes, x_q8),
         GgmlType::Q6K => dot_q6_k_neon(row_bytes, x_q8),
@@ -1768,6 +1820,74 @@ pub fn execute_swiglu_expert_grouped_neon(
 }
 
 /// Scalar/NEON dot-product for GGML `Q2_K` (`84 B / 256` elements) against `ActQ8Block`s.
+pub fn dot_q2_0_neon(row: &[u8], x_q8: &[ActQ8Block]) -> f32 {
+    let nb = x_q8.len() / 2;
+    let mut sum = 0.0f32;
+    for b in 0..nb {
+        let off = b * 18;
+        let d = read_f16_le(row, off);
+        let xb0 = &x_q8[2 * b];
+        let xb1 = &x_q8[2 * b + 1];
+        let mut dot0 = 0i32;
+        for j in 0..32 {
+            let byte = row[off + 2 + (j >> 2)];
+            let q = (((byte >> ((j & 3) * 2)) & 0x03) as i32) - 1;
+            dot0 += q * (xb0.qs[j] as i32);
+        }
+        let mut dot1 = 0i32;
+        for j in 0..32 {
+            let byte = row[off + 2 + 8 + (j >> 2)];
+            let q = (((byte >> ((j & 3) * 2)) & 0x03) as i32) - 1;
+            dot1 += q * (xb1.qs[j] as i32);
+        }
+        sum += d * (xb0.d * (dot0 as f32) + xb1.d * (dot1 as f32));
+    }
+    sum
+}
+
+pub fn dot_q3_k_neon(row: &[u8], x_q8: &[ActQ8Block]) -> f32 {
+    let n_super = x_q8.len() / 8;
+    let mut sum = 0.0f32;
+    for sb in 0..n_super {
+        let base = sb * 110;
+        let hm = &row[base..base + 32];
+        let qs = &row[base + 32..base + 96];
+        let sc_raw = &row[base + 96..base + 108];
+        let d_all = read_f16_le(row, base + 108);
+        let mut is = 0usize;
+        let mut m: u8 = 1;
+        for h128 in 0..2 {
+            let q = &qs[h128 * 32..(h128 + 1) * 32];
+            for j in 0..4 {
+                let shift = j * 2;
+                let xb = &x_q8[sb * 8 + h128 * 4 + j];
+                let low4_0 = if is < 8 { sc_raw[is] & 0x0F } else { (sc_raw[is - 8] >> 4) & 0x0F };
+                let hi2_0 = (sc_raw[8 + (is & 3)] >> (2 * (is >> 2))) & 0x03;
+                let sc0 = (((low4_0 | (hi2_0 << 4)) as i32) - 32) as f32;
+                is += 1;
+                let mut dot0 = 0i32;
+                for l in 0..16 {
+                    let qv = (((q[l] >> shift) & 3) as i32) - if (hm[l] & m) != 0 { 0 } else { 4 };
+                    dot0 += qv * (xb.qs[l] as i32);
+                }
+                let low4_1 = if is < 8 { sc_raw[is] & 0x0F } else { (sc_raw[is - 8] >> 4) & 0x0F };
+                let hi2_1 = (sc_raw[8 + (is & 3)] >> (2 * (is >> 2))) & 0x03;
+                let sc1 = (((low4_1 | (hi2_1 << 4)) as i32) - 32) as f32;
+                is += 1;
+                let mut dot1 = 0i32;
+                for l in 0..16 {
+                    let qv = (((q[l + 16] >> shift) & 3) as i32)
+                        - if (hm[l + 16] & m) != 0 { 0 } else { 4 };
+                    dot1 += qv * (xb.qs[l + 16] as i32);
+                }
+                sum += d_all * xb.d * (sc0 * (dot0 as f32) + sc1 * (dot1 as f32));
+                m = m.wrapping_shl(1);
+            }
+        }
+    }
+    sum
+}
+
 pub fn dot_q2_k_neon(row: &[u8], x_q8: &[ActQ8Block]) -> f32 {
     let n_super = x_q8.len() / 8;
     let mut sum = 0.0f32;

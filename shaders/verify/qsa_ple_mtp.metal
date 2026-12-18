@@ -57,9 +57,18 @@ kernel void qwen4_qsa_rope_kv_write(
 
     const bool is_tree_mode = (p.flags & 1u) != 0u;
     const bool is_mtp       = (p.flags & 2u) != 0u;
+    const bool is_cb_mode   = (p.flags & 64u) != 0u;
     const uint32_t kv_pos   = p.start_pos + tok;
-    const uint32_t depth    = (is_tree_mode && tok < 8u) ? ((p.pos_depths_packed >> (tok * 4u)) & 0xFu) : tok;
-    const uint32_t rope_pos = is_tree_mode ? (p.start_pos + depth) : kv_pos;
+    uint32_t rope_pos;
+    uint32_t cb_phys_tok = 0u;
+    if (is_cb_mode) {
+        const uint4 cb_meta = ((device const uint4 *)(act_arena + p.mrope_aux))[tok];
+        rope_pos    = cb_meta.x;
+        cb_phys_tok = cb_meta.y;
+    } else {
+        const uint32_t depth = (is_tree_mode && tok < 8u) ? ((p.pos_depths_packed >> (tok * 4u)) & 0xFu) : tok;
+        rope_pos = is_tree_mode ? (p.start_pos + depth) : kv_pos;
+    }
 
     if (task < 16u) {
         const uint32_t qh = task;
@@ -106,7 +115,9 @@ kernel void qwen4_qsa_rope_kv_write(
         }
     } else if (task < 18u) {
         uint32_t phys_tok;
-        if (is_mtp) {
+        if (is_cb_mode) {
+            phys_tok = cb_phys_tok;
+        } else if (is_mtp) {
             phys_tok = mtp_sliding_phys_slot(kv_pos);
         } else {
             const int16_t phys_pg = page_table[kv_pos >> 4];
@@ -1448,8 +1459,13 @@ kernel void qwen4_ple_dilated_conv_ring(
     device const float * norm_c = (device const float *)(act_arena + p.norm_c_byte_offset);
     device float       * res_hc = (device float *)(act_arena + p.res_hc_byte_offset);
 
-    const bool linear_commit = (p.parent_packed == 0xFFFFFFFEu);
-    if (linear_commit && p.n_batch > 0u) {
+    const bool linear_commit      = (p.parent_packed == 0xFFFFFFFEu);
+    const bool cb_prefill_inplace = (p.parent_packed == 0xFFFFFFFCu);
+    const bool cb_multi_seq_pack  = (p.parent_packed == 0xFFFFFFFDu);
+    const bool cb_multi_seq_ptr   = (p.parent_packed == 0xFFFFFFFBu);
+    const bool cb_multi_seq       = cb_multi_seq_pack || cb_multi_seq_ptr;
+    const bool linear_chain       = linear_commit || cb_prefill_inplace;
+    if (linear_chain && p.n_batch > 0u) {
         device const float * h_src = ple_ring + (p.base_slot % R) * slot_stride;
         for (uint32_t k = 0; k < 9u; ++k) {
             h[k] = h_src[k * 8192u + gid];
@@ -1457,7 +1473,16 @@ kernel void qwen4_ple_dilated_conv_ring(
     }
 
     for (uint32_t t = 0; t < p.n_batch; ++t) {
-        if (!linear_commit) {
+        uint32_t cb_slot = 0u;
+        if (cb_multi_seq) {
+            cb_slot = cb_multi_seq_ptr
+                ? ((((device const uint4 *)(act_arena + p.base_slot))[t].z) % R)
+                : (((p.base_slot >> (t * 4u)) & 0xFu) % R);
+            device const float * h_src = ple_ring + cb_slot * slot_stride;
+            for (uint32_t k = 0; k < 9u; ++k) {
+                h[k] = h_src[k * 8192u + gid];
+            }
+        } else if (!linear_chain) {
             const uint32_t p_nib = ring_parent_nibble(p.parent_packed, t);
             if (t == 0u || p_nib != (t - 1u)) {
                 const uint32_t src_slot = ring_src_slot_zr(p.base_slot, R, p.parent_packed, t);
@@ -1474,7 +1499,12 @@ kernel void qwen4_ple_dilated_conv_ring(
         for (uint32_t k = 0; k < 8u; ++k) h[k] = h[k + 1u];
         h[8] = xc;
 
-        if (!linear_commit) {
+        if (cb_multi_seq) {
+            device float * hist_out = ple_ring + cb_slot * slot_stride;
+            for (uint32_t k = 0; k < 9u; ++k) {
+                hist_out[k * 8192u + gid] = h[k];
+            }
+        } else if (!linear_chain) {
             const uint32_t out_slot = ring_dst_slot_zr(p.base_slot, R, t);
             device float * hist_out = ple_ring + out_slot * slot_stride;
             for (uint32_t k = 0; k < 9u; ++k) {
@@ -1482,8 +1512,8 @@ kernel void qwen4_ple_dilated_conv_ring(
             }
         }
     }
-    if (linear_commit && p.n_batch > 0u) {
-        const uint32_t final_slot = (p.base_slot + p.n_batch) % R;
+    if (linear_chain && p.n_batch > 0u) {
+        const uint32_t final_slot = cb_prefill_inplace ? (p.base_slot % R) : ((p.base_slot + p.n_batch) % R);
         device float * hist_out = ple_ring + final_slot * slot_stride;
         for (uint32_t k = 0; k < 9u; ++k) {
             hist_out[k * 8192u + gid] = h[k];

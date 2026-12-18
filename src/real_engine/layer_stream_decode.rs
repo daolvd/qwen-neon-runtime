@@ -512,6 +512,37 @@ impl Qwen4RealEngine {
             }
         }
 
+        self.run_layer_stream_40l_core(
+            n_batch,
+            start_pos,
+            init_update_iir,
+            mandatory_k,
+            min_gate_mass,
+            exact_top8,
+            is_spec_draft,
+            sched,
+            head_mode,
+            misses_at_entry,
+        )
+    }
+
+    /// Shared 40-layer zero-replay split-overlap GPU+NVMe decode core used by BOTH
+    /// single-sequence speculative verify AND multi-sequence Continuous Batching (`M = 1..=8`).
+    /// Caller must have populated `l.res_hc`, `l.ple_emb`, `l.pos_thw` (and `l.qsa_sel_idx/cnt` in CB mode).
+    pub(super) fn run_layer_stream_40l_core(
+        &mut self,
+        n_batch: usize,
+        start_pos: usize,
+        init_update_iir: bool,
+        mandatory_k: usize,
+        min_gate_mass: f32,
+        exact_top8: bool,
+        is_spec_draft: bool,
+        sched: TreeRingSchedule,
+        head_mode: HeadEvalMode,
+        misses_at_entry: u64,
+    ) -> usize {
+        let l = &DECODE_ACT_LAYOUT;
         self.clear_cluster_miss_info();
         self.expert_cache.release_all_scratch_banks();
         let bg_tune = async_bg_tune();

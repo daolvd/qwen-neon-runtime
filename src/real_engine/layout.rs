@@ -534,6 +534,31 @@ pub const fn act_arena_bytes_for_blocks(allocated_logical_blocks: usize) -> usiz
     )
 }
 
+/// Computes `act_arena` byte size accounting for RAM-scaled Continuous Batching (`cb_max_slots`):
+/// - When `cb_max_slots <= MAX_BATCH` (`8`): returns `act_arena_bytes_for_blocks` (`0 B` extra!).
+/// - When `cb_max_slots > MAX_BATCH` (`9..=32`): ensures the shared `ACT_ARENA_SCORES_BASE` tail
+///   (unused by CB since QSA Lightning Indexer is skipped) can hold `cb_max_slots × VOCAB_SIZE` FP32
+///   logits in one single `tile_m16` / `steel32x64` LM Head sweep!
+#[inline]
+pub const fn act_arena_bytes_for_blocks_and_cb(
+    allocated_logical_blocks: usize,
+    cb_max_slots: usize,
+) -> usize {
+    let base = act_arena_bytes_for_blocks(allocated_logical_blocks);
+    if cb_max_slots <= MAX_BATCH {
+        return base;
+    }
+    let cb_req = align_up_pow2(
+        ACT_ARENA_SCORES_BASE + cb_max_slots * VOCAB_SIZE * core::mem::size_of::<f32>(),
+        PAGE_SIZE,
+    );
+    if cb_req > base {
+        cb_req
+    } else {
+        base
+    }
+}
+
 /// Legacy default `act_arena` byte size sized for `KV_MAX_LOGICAL_BLOCKS` (`128K`).
 pub const ACT_ARENA_TOTAL_BYTES: usize = act_arena_bytes_for_blocks(KV_MAX_LOGICAL_BLOCKS);
 

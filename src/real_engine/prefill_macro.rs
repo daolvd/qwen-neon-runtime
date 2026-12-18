@@ -20,7 +20,7 @@ use crate::quant_neon::{bf16_to_f32, dot_f32_neon, neon_parallel_for};
 use super::config::{
     HcWeights, PrefillMode, SublayerKind, HC_DIM, HC_STREAMS, HIDDEN_SIZE, IDX_HEAD_DIM,
     IDX_Q_HEADS, INTER_SIZE, MAX_BATCH, NUM_EXPERTS, NUM_TRUNK_LAYERS, PREFILL_MAX_BATCH,
-    QSA_HEAD_DIM, QSA_KV_HEADS, QSA_Q_HEADS, RING_SLOTS, TOP_K_EXPERTS, VOCAB_SIZE,
+    QSA_HEAD_DIM, QSA_KV_HEADS, QSA_Q_HEADS, TOP_K_EXPERTS, VOCAB_SIZE,
 };
 use super::layout::{
     MacroActLayout, MacroMoePassDesc, MacroStageProf, MacroStagingMode, DECODE_ACT_LAYOUT,
@@ -475,7 +475,7 @@ impl Qwen4RealEngine {
 
         // 5) Commit `n_batch` tokens (`O(1)` ring advance + DFlash2 KV inject OR batched `blk.40` MTP `kv_only` flush!)
         let t_cm = Instant::now();
-        self.ring_slot = (self.ring_slot + n_batch) % RING_SLOTS;
+        self.ring_slot = (self.ring_slot + n_batch) % self.ring_slots;
         let prev_len = self.committed_tokens.len();
         if let Some(ref feat_arena) = macro_dflash_feat {
             let n_tail = n_batch - dflash_local_lo;
@@ -700,8 +700,8 @@ impl Qwen4RealEngine {
                             norm_conv_core_offset: ple.ple_norm_conv.offset,
                             conv1d_core_offset: ple.ple_conv1d.offset,
                             n_batch: sub_u,
-                            base_slot: ((self.ring_slot + b0 + s) % RING_SLOTS) as u32,
-                            ring_slots: RING_SLOTS as u32,
+                            base_slot: ((self.ring_slot + b0 + s) % self.ring_slots) as u32,
+                            ring_slots: self.ring_slots as u32,
                             parent_packed: 0xFFFF_FFFE,
                         },
                     );
@@ -820,7 +820,7 @@ impl Qwen4RealEngine {
                             0u32
                         };
                         let out_off = ml.sub_out.row_offset(s);
-                        let base_slot = ((self.ring_slot + b0 + s) % RING_SLOTS) as u32;
+                        let base_slot = ((self.ring_slot + b0 + s) % self.ring_slots) as u32;
 
                         self.metal.begin_concurrent();
                         self.encode_core_qgemm_on(
@@ -874,7 +874,7 @@ impl Qwen4RealEngine {
                                 ssm_a_core_offset: gdn.ssm_a.offset,
                                 n_batch: sub_u,
                                 base_slot,
-                                ring_slots: RING_SLOTS as u32,
+                                ring_slots: self.ring_slots as u32,
                                 parent_packed: 0xFFFF_FFFE,
                             },
                         );
@@ -895,7 +895,7 @@ impl Qwen4RealEngine {
                                 ssm_norm_core_offset: gdn.ssm_norm.offset,
                                 n_batch: sub_u,
                                 base_slot,
-                                ring_slots: RING_SLOTS as u32,
+                                ring_slots: self.ring_slots as u32,
                                 parent_packed: 0xFFFF_FFFE,
                                 wy_a_inv_byte_offset: ml.gdn_wy_a_inv.offset(),
                                 wy_w_byte_offset: ml.gdn_wy_w.offset(),

@@ -25,12 +25,14 @@ use std::time::{Duration, Instant};
 /// - `QWEN4_MAX_HTTP_THREADS`: max concurrent HTTP connection threads (`2..=256`, default `32`).
 /// - `QWEN4_QUEUE_PREFIX_SKIPS`: anti-starvation skip cap for prefix-affinity reordering (`0..=8`, default `2`).
 /// - `QWEN4_QUEUE_HEARTBEAT_MS`: SSE keepalive interval while queued (`250..=15000`, default `1500`).
+/// - `QWEN4_CB_MAX_SLOTS`: max concurrent Continuous Batching sequences (`1..=8`, default `8`; `1` disables CB).
 #[derive(Clone, Copy, Debug)]
 pub struct ServerConcurrencyConfig {
     pub max_queue: usize,
     pub max_http_threads: usize,
     pub max_prefix_skips: usize,
     pub heartbeat_ms: u64,
+    pub cb_max_slots: usize,
 }
 
 impl Default for ServerConcurrencyConfig {
@@ -40,6 +42,7 @@ impl Default for ServerConcurrencyConfig {
             max_http_threads: 32,
             max_prefix_skips: 2,
             heartbeat_ms: 1_500,
+            cb_max_slots: 8,
         }
     }
 }
@@ -65,6 +68,11 @@ impl ServerConcurrencyConfig {
         if let Ok(raw) = std::env::var("QWEN4_QUEUE_HEARTBEAT_MS") {
             if let Ok(v) = raw.trim().parse::<u64>() {
                 cfg.heartbeat_ms = v.clamp(250, 15_000);
+            }
+        }
+        if let Ok(raw) = std::env::var("QWEN4_CB_MAX_SLOTS") {
+            if let Ok(v) = raw.trim().parse::<usize>() {
+                cfg.cb_max_slots = v.clamp(1, 32);
             }
         }
         cfg
@@ -95,6 +103,9 @@ pub struct LiveServerState {
     pub rejected_requests: AtomicU64,
     pub cancelled_queued: AtomicU64,
     pub prefix_reorders: AtomicU64,
+    pub cb_active_slots: AtomicUsize,
+    pub cb_batched_steps: AtomicU64,
+    pub cb_batched_tokens: AtomicU64,
 }
 
 impl LiveServerState {
@@ -129,6 +140,9 @@ impl LiveServerState {
             rejected_requests: AtomicU64::new(0),
             cancelled_queued: AtomicU64::new(0),
             prefix_reorders: AtomicU64::new(0),
+            cb_active_slots: AtomicUsize::new(0),
+            cb_batched_steps: AtomicU64::new(0),
+            cb_batched_tokens: AtomicU64::new(0),
         }
     }
 
@@ -158,8 +172,11 @@ impl LiveServerState {
         let rejected = self.rejected_requests.load(Ordering::Relaxed);
         let cancelled = self.cancelled_queued.load(Ordering::Relaxed);
         let reorders = self.prefix_reorders.load(Ordering::Relaxed);
+        let cb_active = self.cb_active_slots.load(Ordering::Relaxed);
+        let cb_steps = self.cb_batched_steps.load(Ordering::Relaxed);
+        let cb_tokens = self.cb_batched_tokens.load(Ordering::Relaxed);
         let extra = format!(
-            ",\"busy\":{},\"queue_depth\":{},\"max_queue\":{},\"active_http\":{},\"completed_requests\":{},\"rejected_requests\":{},\"cancelled_queued\":{},\"prefix_reorders\":{}",
+            ",\"busy\":{},\"queue_depth\":{},\"max_queue\":{},\"active_http\":{},\"completed_requests\":{},\"rejected_requests\":{},\"cancelled_queued\":{},\"prefix_reorders\":{},\"cb_max_slots\":{},\"cb_active_slots\":{},\"cb_batched_steps\":{},\"cb_batched_tokens\":{}",
             busy,
             q_depth,
             self.cfg.max_queue,
@@ -168,6 +185,10 @@ impl LiveServerState {
             rejected,
             cancelled,
             reorders,
+            self.cfg.cb_max_slots,
+            cb_active,
+            cb_steps,
+            cb_tokens,
         );
         splice_json_object_fields(&base, &extra)
     }
@@ -180,13 +201,15 @@ impl LiveServerState {
             .map(|g| (g.primary_model_id.clone(), g.max_seq, g.ctx_tokens))
             .unwrap_or_else(|_| ("qwen4-35b-a3b".to_string(), 0, 0));
         format!(
-            "{{\"status\":\"ok\",\"model\":\"{}\",\"max_seq\":{},\"ctx_tokens\":{},\"busy\":{},\"queue_depth\":{},\"max_queue\":{},\"completed_requests\":{}}}",
+            "{{\"status\":\"ok\",\"model\":\"{}\",\"max_seq\":{},\"ctx_tokens\":{},\"busy\":{},\"queue_depth\":{},\"max_queue\":{},\"cb_active_slots\":{},\"cb_max_slots\":{},\"completed_requests\":{}}}",
             model_id,
             max_seq,
             ctx_tokens,
             self.gpu_busy.load(Ordering::Relaxed),
             self.queue_depth.load(Ordering::Relaxed),
             self.cfg.max_queue,
+            self.cb_active_slots.load(Ordering::Relaxed),
+            self.cfg.cb_max_slots,
             self.completed_requests.load(Ordering::Relaxed),
         )
     }
@@ -463,6 +486,81 @@ impl<P> InferenceQueue<P> {
         }
     }
 
+    /// Non-blocking check for whether at least one non-cancelled waiting job matches `pred`.
+    pub fn has_pending_matching<F>(&self, mut pred: F) -> bool
+    where
+        F: FnMut(&P) -> bool,
+    {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        inner
+            .jobs
+            .iter()
+            .any(|j| !j.cancelled.load(Ordering::Acquire) && pred(&j.payload))
+    }
+
+    /// Non-blocking FIFO pop of the earliest non-cancelled waiting job matching `pred`,
+    /// leaving non-matching jobs (e.g. `Reset`, `UiStream`, multimodal vision) untouched.
+    pub fn try_pop_matching<F>(&self, mut pred: F) -> Option<PoppedJob<P>>
+    where
+        F: FnMut(&P) -> bool,
+    {
+        let mut inner = self.inner.lock().ok()?;
+        let mut idx = 0usize;
+        while idx < inner.jobs.len() {
+            if inner.jobs[idx].cancelled.load(Ordering::Acquire) {
+                if let Some(dropped) = inner.jobs.remove(idx) {
+                    self.live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
+                    let (lock, cv) = &*dropped.started_pair;
+                    if let Ok(mut started) = lock.lock() {
+                        *started = true;
+                        cv.notify_all();
+                    }
+                }
+                continue;
+            }
+            if pred(&inner.jobs[idx].payload) {
+                let job = inner.jobs.remove(idx)?;
+                self.live
+                    .queue_depth
+                    .store(inner.jobs.len(), Ordering::Relaxed);
+                let queue_wait = job.enqueued_at.elapsed();
+                return Some(PoppedJob {
+                    job,
+                    queue_wait,
+                    reordered_for_prefix: false,
+                });
+            }
+            idx += 1;
+        }
+        self.live
+            .queue_depth
+            .store(inner.jobs.len(), Ordering::Relaxed);
+        None
+    }
+
+    /// Re-inserts a job at the front of the queue (used when a popped CB candidate exceeds
+    /// currently free KV pages and must wait without dropping or starving).
+    pub fn push_front(&self, job: QueuedJob<P>) {
+        if job.cancelled.load(Ordering::Acquire) {
+            self.live.cancelled_queued.fetch_add(1, Ordering::Relaxed);
+            let (lock, cv) = &*job.started_pair;
+            if let Ok(mut started) = lock.lock() {
+                *started = true;
+                cv.notify_all();
+            }
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.jobs.push_front(job);
+            self.live
+                .queue_depth
+                .store(inner.jobs.len(), Ordering::Relaxed);
+            self.cv.notify_one();
+        }
+    }
+
     pub fn close(&self) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.closed = true;
@@ -607,6 +705,7 @@ mod tests {
             max_http_threads: 4,
             max_prefix_skips: 2,
             heartbeat_ms: 500,
+            cb_max_slots: 8,
         };
         let live = test_live(cfg);
         live.gpu_busy.store(true, Ordering::Release);
@@ -641,6 +740,7 @@ mod tests {
             max_http_threads: 8,
             max_prefix_skips: 1, // head can be skipped at most once!
             heartbeat_ms: 500,
+            cb_max_slots: 8,
         };
         let live = test_live(cfg);
         let q: InferenceQueue<&'static str> = InferenceQueue::new(cfg, Arc::clone(&live));
@@ -697,5 +797,38 @@ mod tests {
         assert_eq!(live.active_http.load(Ordering::Relaxed), 1);
         let _g3 = live.try_acquire_http_slot().expect("slot freed");
         drop(g2);
+    }
+
+    #[test]
+    fn test_cb_try_pop_matching_and_push_front() {
+        let cfg = ServerConcurrencyConfig::default();
+        let live = test_live(cfg);
+        let q: InferenceQueue<&'static str> = InferenceQueue::new(cfg, Arc::clone(&live));
+
+        q.enqueue("reset", String::new(), None, false).unwrap();
+        let t_dead = q.enqueue("cb_dead", String::new(), None, false).unwrap();
+        t_dead.cancelled.store(true, Ordering::Release);
+        q.enqueue("cb_1", String::new(), None, false).unwrap();
+        q.enqueue("cb_2", String::new(), None, false).unwrap();
+
+        assert!(q.has_pending_matching(|p| p.starts_with("cb_")));
+        let p1 = q
+            .try_pop_matching(|p| p.starts_with("cb_"))
+            .expect("pop cb_1");
+        assert_eq!(p1.job.payload, "cb_1");
+        // Push back to front and verify FIFO preservation while `reset` stays untouched.
+        q.push_front(p1.job);
+        let p1_again = q
+            .try_pop_matching(|p| p.starts_with("cb_"))
+            .expect("re-pop cb_1");
+        assert_eq!(p1_again.job.payload, "cb_1");
+        let p2 = q
+            .try_pop_matching(|p| p.starts_with("cb_"))
+            .expect("pop cb_2");
+        assert_eq!(p2.job.payload, "cb_2");
+        assert!(!q.has_pending_matching(|p| p.starts_with("cb_")));
+        assert!(q.try_pop_matching(|p| p.starts_with("cb_")).is_none());
+        let rem = q.pop_next("").expect("reset remains");
+        assert_eq!(rem.job.payload, "reset");
     }
 }

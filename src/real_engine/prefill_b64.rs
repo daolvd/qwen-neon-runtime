@@ -11,7 +11,7 @@ use crate::metal_backend::{
 
 use super::config::{
     SublayerKind, HC_DIM, HC_STREAMS, HIDDEN_SIZE, INTER_SIZE, NUM_EXPERTS, NUM_TRUNK_LAYERS,
-    PREFILL_MAX_BATCH, RING_SLOTS, TOP_K_EXPERTS, VOCAB_SIZE,
+    PREFILL_MAX_BATCH, TOP_K_EXPERTS, VOCAB_SIZE,
 };
 use super::layout::{DECODE_ACT_LAYOUT, PREFILL_ACT_LAYOUT};
 use super::scheduler::TreeRingSchedule;
@@ -19,7 +19,7 @@ use super::Qwen4RealEngine;
 
 impl Qwen4RealEngine {
     #[allow(clippy::too_many_arguments)]
-    fn encode_prefill_layer_step1_b64(
+    pub(super) fn encode_prefill_layer_step1_b64(
         &self,
         il: usize,
         start_pos: usize,
@@ -36,6 +36,11 @@ impl Qwen4RealEngine {
         let l = &PREFILL_ACT_LAYOUT;
         let nb = n_batch as u32;
         let lw = &self.layers[il];
+        let ring_base = if sched.is_cb_mode() {
+            sched.cb_base_slot()
+        } else {
+            self.ring_slot as u32
+        };
 
         if let Some(ple) = lw.ple {
             debug_assert!(!has_prev_ffn_combine);
@@ -78,8 +83,8 @@ impl Qwen4RealEngine {
                     norm_conv_core_offset: ple.ple_norm_conv.offset,
                     conv1d_core_offset: ple.ple_conv1d.offset,
                     n_batch: nb,
-                    base_slot: self.ring_slot as u32,
-                    ring_slots: RING_SLOTS as u32,
+                    base_slot: ring_base,
+                    ring_slots: self.ring_slots as u32,
                     parent_packed: sched.parent_packed,
                 },
             );
@@ -106,16 +111,18 @@ impl Qwen4RealEngine {
                     pad0: 0,
                 },
             );
-            if let Some(ref dflash2) = self.dflash2 {
-                dflash2.encode_extract_into_self(
-                    &self.metal,
-                    &self.act_arena,
-                    l.res_hc.offset(),
-                    0,
-                    n_batch,
-                    0,
-                    il,
-                );
+            if !sched.is_cb_mode() {
+                if let Some(ref dflash2) = self.dflash2 {
+                    dflash2.encode_extract_into_self(
+                        &self.metal,
+                        &self.act_arena,
+                        l.res_hc.offset(),
+                        0,
+                        n_batch,
+                        0,
+                        il,
+                    );
+                }
             }
             self.encode_hc_down_up_collapse_fused_in(l, &lw.hc_attn, l.cur_2048.offset(), nb);
         }
@@ -168,8 +175,8 @@ impl Qwen4RealEngine {
                         dt_bias_core_offset: gdn.dt_bias.offset,
                         ssm_a_core_offset: gdn.ssm_a.offset,
                         n_batch: nb,
-                        base_slot: self.ring_slot as u32,
-                        ring_slots: RING_SLOTS as u32,
+                        base_slot: ring_base,
+                        ring_slots: self.ring_slots as u32,
                         parent_packed: sched.parent_packed,
                     },
                 );
@@ -189,8 +196,8 @@ impl Qwen4RealEngine {
                         gated_out_byte_offset: l.gdn_gated_out.offset(),
                         ssm_norm_core_offset: gdn.ssm_norm.offset,
                         n_batch: nb,
-                        base_slot: self.ring_slot as u32,
-                        ring_slots: RING_SLOTS as u32,
+                        base_slot: ring_base,
+                        ring_slots: self.ring_slots as u32,
                         parent_packed: sched.parent_packed,
                         wy_a_inv_byte_offset: l.gdn_wy_a_inv.offset(),
                         wy_w_byte_offset: l.gdn_wy_w.offset(),
@@ -318,7 +325,7 @@ impl Qwen4RealEngine {
         self.metal.end_concurrent();
     }
 
-    fn encode_prefill_layer_moe_b64(
+    pub(super) fn encode_prefill_layer_moe_b64(
         &self,
         il: usize,
         n_batch: usize,
@@ -632,7 +639,7 @@ impl Qwen4RealEngine {
 
         // Commit `n_batch` tokens (`O(1)` ring advance + DFlash2 KV inject OR batched `blk.40` MTP `kv_only` flush)!
         let t_cm = Instant::now();
-        self.ring_slot = (self.ring_slot + n_batch) % RING_SLOTS;
+        self.ring_slot = (self.ring_slot + n_batch) % self.ring_slots;
         let prev_len = self.committed_tokens.len();
         if self.use_dflash2() {
             let mut h_final = [0.0f32; HC_DIM];

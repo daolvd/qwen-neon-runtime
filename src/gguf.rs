@@ -40,6 +40,7 @@ pub enum GgmlType {
     F64 = 28,
     IQ1M = 29,
     BF16 = 30,
+    Q2_0 = 42,
 }
 
 impl GgmlType {
@@ -74,6 +75,7 @@ impl GgmlType {
             28 => Self::F64,
             29 => Self::IQ1M,
             30 => Self::BF16,
+            42 => Self::Q2_0,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -92,6 +94,7 @@ impl GgmlType {
             Self::F64 | Self::I64 => (8, 1),
             Self::I8 => (1, 1),
             Self::Q4_0 | Self::IQ4NL => (18, 32),
+            Self::Q2_0 => (18, 64),
             Self::Q4_1 => (20, 32),
             Self::Q5_0 => (22, 32),
             Self::Q5_1 => (24, 32),
@@ -801,10 +804,13 @@ mod tests {
 
         // Q4_0 / Q8_0 / IQ4_NL / IQ4_XS / Q4_K / Q5_K / Q6_K dot consistency (`dot(dequant(row), x) ≈ dot_quant_row_neon(row, x_q8)`)
         for &gtype in &[
+            GgmlType::Q2_0,
             GgmlType::Q4_0,
             GgmlType::Q8_0,
             GgmlType::IQ4NL,
             GgmlType::IQ4XS,
+            GgmlType::Q2K,
+            GgmlType::Q3K,
             GgmlType::Q4K,
             GgmlType::Q5K,
             GgmlType::Q6K,
@@ -816,6 +822,12 @@ mod tests {
             }
             // Write valid finite f16 scales (`0x3800 = 0.5`) at block scale offsets so no NaN/Inf!
             match gtype {
+                GgmlType::Q2_0 => {
+                    for b in 0..4 {
+                        raw[b * 18] = 0x00;
+                        raw[b * 18 + 1] = 0x38;
+                    }
+                }
                 GgmlType::Q4_0 | GgmlType::IQ4NL => {
                     for b in 0..8 {
                         raw[b * 18] = 0x00;
@@ -831,6 +843,16 @@ mod tests {
                 GgmlType::IQ4XS => {
                     raw[0] = 0x00;
                     raw[1] = 0x34;
+                }
+                GgmlType::Q2K => {
+                    raw[80] = 0x00;
+                    raw[81] = 0x34;
+                    raw[82] = 0x00;
+                    raw[83] = 0x30;
+                }
+                GgmlType::Q3K => {
+                    raw[108] = 0x00;
+                    raw[109] = 0x34;
                 }
                 GgmlType::Q4K | GgmlType::Q5K => {
                     raw[0] = 0x00;

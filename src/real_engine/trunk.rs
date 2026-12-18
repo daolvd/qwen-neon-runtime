@@ -16,7 +16,7 @@ use crate::metal_backend::{
 use super::config::{
     HcWeights, HeadEvalMode, QsaLayerWeights, SublayerKind, HC_DIM, HIDDEN_SIZE, IDX_HEAD_DIM,
     IDX_Q_HEADS, INTER_SIZE, NUM_EXPERTS, NUM_TRUNK_LAYERS, QSA_HEAD_DIM, QSA_KV_HEADS,
-    QSA_Q_HEADS, RING_SLOTS, TOP_K_EXPERTS, VOCAB_SIZE,
+    QSA_Q_HEADS, TOP_K_EXPERTS, VOCAB_SIZE,
 };
 use super::layout::{
     act_off, ActLayout, DECODE_ACT_LAYOUT, MAX_UNIQUE_MOE_TASKS, QSA_MAX_SEL_STRIDE,
@@ -270,12 +270,15 @@ impl Qwen4RealEngine {
         check_kv_miss: bool,
     ) {
         let nb = n_batch as u32;
-        assert!(
-            start_pos + n_batch <= self.max_seq,
-            "Context length ({}) exceeded max_seq ({})",
-            start_pos + n_batch,
-            self.max_seq
-        );
+        let is_cb = sched.is_cb_mode();
+        if !is_cb {
+            assert!(
+                start_pos + n_batch <= self.max_seq,
+                "Context length ({}) exceeded max_seq ({})",
+                start_pos + n_batch,
+                self.max_seq
+            );
+        }
         self.metal.begin_concurrent();
         self.encode_core_qgemm(
             qsa.attn_q.offset,
@@ -310,28 +313,30 @@ impl Qwen4RealEngine {
             2,
             1.0,
         );
-        self.encode_core_qgemm(
-            qsa.idx_q_proj.offset,
-            qsa.idx_q_proj.ggml_type,
-            l.cur_2048.offset(),
-            l.qsa_idx_q.offset(),
-            HIDDEN_SIZE,
-            IDX_Q_HEADS * IDX_HEAD_DIM,
-            nb,
-            2,
-            1.0,
-        );
-        self.encode_core_qgemm(
-            qsa.idx_k_proj.offset,
-            qsa.idx_k_proj.ggml_type,
-            l.cur_2048.offset(),
-            l.qsa_idx_k.offset(),
-            HIDDEN_SIZE,
-            IDX_HEAD_DIM,
-            nb,
-            2,
-            1.0,
-        );
+        if !is_cb {
+            self.encode_core_qgemm(
+                qsa.idx_q_proj.offset,
+                qsa.idx_q_proj.ggml_type,
+                l.cur_2048.offset(),
+                l.qsa_idx_q.offset(),
+                HIDDEN_SIZE,
+                IDX_Q_HEADS * IDX_HEAD_DIM,
+                nb,
+                2,
+                1.0,
+            );
+            self.encode_core_qgemm(
+                qsa.idx_k_proj.offset,
+                qsa.idx_k_proj.ggml_type,
+                l.cur_2048.offset(),
+                l.qsa_idx_k.offset(),
+                HIDDEN_SIZE,
+                IDX_HEAD_DIM,
+                nb,
+                2,
+                1.0,
+            );
+        }
         self.metal.end_concurrent();
 
         let (k_off, v_off, idx_raw_off, idx_pool_off, iir_off, pt_off) =
@@ -339,13 +344,19 @@ impl Qwen4RealEngine {
         let cold_pt_off = self.qsa_cold_pt_offset(qsa.qsa_idx);
         let is_mtp = qsa.qsa_idx >= KV_NUM_TRUNK_QSA;
         let max_sel = QSA_MAX_SEL_STRIDE as u32;
-        let (mrope_flags, mrope_aux) = self.mrope_flags_and_aux(l.pos_thw.offset(), 0);
-        let flags = (sched.is_tree as u32)
-            | ((is_mtp as u32) << 1)
-            | ((check_miss as u32) << 2)
-            | ((update_iir as u32) << 3)
-            | ((check_kv_miss as u32) << 4)
-            | mrope_flags;
+        let (flags, mrope_aux) = if is_cb {
+            // Bit 6 (64): Continuous Batching direct-phys KV mode; `mrope_aux` points to `uint4[8]` `(rope_pos, phys_tok, 0, 0)` in `l.pos_thw`!
+            (64u32 | ((check_miss as u32) << 2), l.pos_thw.offset())
+        } else {
+            let (mrope_flags, aux) = self.mrope_flags_and_aux(l.pos_thw.offset(), 0);
+            let f = (sched.is_tree as u32)
+                | ((is_mtp as u32) << 1)
+                | ((check_miss as u32) << 2)
+                | ((update_iir as u32) << 3)
+                | ((check_kv_miss as u32) << 4)
+                | mrope_flags;
+            (f, aux)
+        };
 
         self.metal.encode_qsa_gpu_prep(
             &self.core_arena,
@@ -398,6 +409,19 @@ impl Qwen4RealEngine {
             },
         );
 
+        let (fa4_sel_idx_off, fa4_sel_cnt_off) = if is_cb {
+            // Persistent CB selection list untouched across layers `0..39`:
+            // - `DECODE_ACT_LAYOUT` (`M<=8`): `mtp_short_logits` (`256 KiB` > `131 KiB`)
+            // - `PREFILL_ACT_LAYOUT` (`M=9..32`): `h_nextn_snaps` (`2.0 MiB` > `525 KiB`)
+            let base = if l.max_batch > super::config::MAX_BATCH {
+                l.h_nextn_snaps.offset()
+            } else {
+                l.mtp_short_logits.offset()
+            };
+            (base + 256, base)
+        } else {
+            (l.qsa_sel_idx.offset(), l.qsa_sel_cnt.offset())
+        };
         self.metal.encode_fa4_qsa(
             &self.act_arena,
             &self.context_arena,
@@ -407,8 +431,8 @@ impl Qwen4RealEngine {
             &Fa4QsaParams {
                 q_byte_offset: l.qsa_q_roped.offset(),
                 gate_byte_offset: l.qsa_gate.offset(),
-                sel_idx_byte_offset: l.qsa_sel_idx.offset(),
-                sel_cnt_byte_offset: l.qsa_sel_cnt.offset(),
+                sel_idx_byte_offset: fa4_sel_idx_off,
+                sel_cnt_byte_offset: fa4_sel_cnt_off,
                 out_byte_offset: l.qsa_gated_out.offset(),
                 max_sel,
                 n_batch: nb,
@@ -472,6 +496,11 @@ impl Qwen4RealEngine {
         let l = &DECODE_ACT_LAYOUT;
         let nb = n_batch as u32;
         let lw = &self.layers[il];
+        let ring_base = if sched.is_cb_mode() {
+            sched.cb_base_slot()
+        } else {
+            self.ring_slot as u32
+        };
 
         // 1) Fused Layer Entry `[optional prev FFN combine] + [optional LAYER_ENTRY_RES_HC[il] snap] + hc_attn.norm` + `hc_attn down/up/collapse`!
         if let Some(ple) = lw.ple {
@@ -515,8 +544,8 @@ impl Qwen4RealEngine {
                     norm_conv_core_offset: ple.ple_norm_conv.offset,
                     conv1d_core_offset: ple.ple_conv1d.offset,
                     n_batch: nb,
-                    base_slot: self.ring_slot as u32,
-                    ring_slots: RING_SLOTS as u32,
+                    base_slot: ring_base,
+                    ring_slots: self.ring_slots as u32,
                     parent_packed: sched.parent_packed,
                 },
             );
@@ -544,16 +573,18 @@ impl Qwen4RealEngine {
                     pad0: 0,
                 },
             );
-            if let Some(ref dflash2) = self.dflash2 {
-                dflash2.encode_extract_into_self(
-                    &self.metal,
-                    &self.act_arena,
-                    l.res_hc.offset(),
-                    0,
-                    n_batch,
-                    0,
-                    il,
-                );
+            if !sched.is_cb_mode() {
+                if let Some(ref dflash2) = self.dflash2 {
+                    dflash2.encode_extract_into_self(
+                        &self.metal,
+                        &self.act_arena,
+                        l.res_hc.offset(),
+                        0,
+                        n_batch,
+                        0,
+                        il,
+                    );
+                }
             }
             self.encode_hc_down_up_collapse_fused(&lw.hc_attn, l.cur_2048.offset(), nb);
         }
@@ -607,8 +638,8 @@ impl Qwen4RealEngine {
                         dt_bias_core_offset: gdn.dt_bias.offset,
                         ssm_a_core_offset: gdn.ssm_a.offset,
                         n_batch: nb,
-                        base_slot: self.ring_slot as u32,
-                        ring_slots: RING_SLOTS as u32,
+                        base_slot: ring_base,
+                        ring_slots: self.ring_slots as u32,
                         parent_packed: sched.parent_packed,
                     },
                 );
@@ -628,8 +659,8 @@ impl Qwen4RealEngine {
                         gated_out_byte_offset: l.gdn_gated_out.offset(),
                         ssm_norm_core_offset: gdn.ssm_norm.offset,
                         n_batch: nb,
-                        base_slot: self.ring_slot as u32,
-                        ring_slots: RING_SLOTS as u32,
+                        base_slot: ring_base,
+                        ring_slots: self.ring_slots as u32,
                         parent_packed: sched.parent_packed,
                         wy_a_inv_byte_offset: 0,
                         wy_w_byte_offset: 0,

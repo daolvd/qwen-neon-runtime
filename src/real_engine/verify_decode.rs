@@ -17,7 +17,7 @@ use crate::tokenizer_qwen4::Qwen4Tokenizer;
 use super::config::{
     HeadEvalMode, MtpBlockWeights, HC_DIM, HC_STREAMS, HIDDEN_SIZE, IDX_HEAD_DIM,
     IDX_RAW_RING_SLOTS, INTER_SIZE, MAX_BATCH, MTP_LAYER_IDX, NUM_EXPERTS, NUM_TRUNK_LAYERS,
-    QSA_HEAD_DIM, QSA_KV_HEADS, RING_SLOTS, TOP_K_EXPERTS, VOCAB_SIZE,
+    QSA_HEAD_DIM, QSA_KV_HEADS, TOP_K_EXPERTS, VOCAB_SIZE,
 };
 use super::expert_predictor::MAX_PREDICTOR_HORIZON;
 use super::layout::{
@@ -677,7 +677,7 @@ impl Qwen4RealEngine {
         let snap_idx = accepted_count - 1;
 
         // 1) Zero-Copy 5-Slot Ring Pointer Advance across ALL 30 GDN matrices, 30 GDN conv1ds, and PLE conv1d!
-        self.ring_slot = (self.ring_slot + accepted_count) % RING_SLOTS;
+        self.ring_slot = (self.ring_slot + accepted_count) % self.ring_slots;
 
         // 2) Queue DFlash2 zero-overhead fused inject OR teacher-forced `(tok[p+1], trunk_h[p])` pairs for `blk.40` Native MTP
         let prev_len = self.committed_tokens.len();
@@ -1397,11 +1397,12 @@ impl Qwen4RealEngine {
             }
         }
         let win_last_node = *accepted_nodes.last().unwrap();
+        let r_slots = self.ring_slots;
         let target_ring_slot =
-            TreeRingSchedule::commit_ring_slot(self.ring_slot, win_last_node, RING_SLOTS);
-        // Set `self.ring_slot` so `commit_accepted_tokens`'s `+ path_tokens.len()` lands on `target_ring_slot` mod `RING_SLOTS`!
+            TreeRingSchedule::commit_ring_slot(self.ring_slot, win_last_node, r_slots);
+        // Set `self.ring_slot` so `commit_accepted_tokens`'s `+ path_tokens.len()` lands on `target_ring_slot` mod `ring_slots`!
         self.ring_slot =
-            (target_ring_slot + RING_SLOTS - (path_tokens.len() % RING_SLOTS)) % RING_SLOTS;
+            (target_ring_slot + r_slots - (path_tokens.len() % r_slots)) % r_slots;
         self.commit_accepted_tokens(&path_tokens, path_tokens.len());
         debug_assert_eq!(self.ring_slot, target_ring_slot);
     }
